@@ -69,3 +69,65 @@ def group_products_by_number(products: list[dict]) -> dict[str, list[dict]]:
         if number is not None:
             grouped[number].append(product)
     return dict(grouped)
+
+
+from models import Card as _Card
+
+_CARD_COLUMNS = {c.name for c in _Card.__table__.columns}
+
+
+def _set_if_column(card: dict, column: str, value) -> None:
+    if column in _CARD_COLUMNS:
+        card[column] = value
+
+
+def _strip_variant_suffix(name: str) -> str:
+    return _NAME_SUFFIX_RE.sub("", str(name or "")).strip()
+
+
+def build_borrowed_card(set_row, number3: str, products: list[dict], prices: dict[int, dict]) -> dict:
+    """Fold one card number's variant products into a single upsert-ready dict."""
+    tcg_set_id = set_row.tcg_set_id
+    lang = set_row.lang or "en"
+    tcg_card_id = f"{tcg_set_id}-{number3}"
+    card: dict = {
+        "id": f"{tcg_card_id}_{lang}",
+        "tcg_card_id": tcg_card_id,
+        "set_id": tcg_set_id,
+        "number": number3,
+        "lang": lang,
+        "is_custom": False,
+        "is_digital": bool(getattr(set_row, "is_digital", False)),
+        "data_source_provider": PROVIDER,
+        "variants_normal": False,
+        "variants_reverse": False,
+        "variants_holo": False,
+    }
+
+    normal_product = None
+    for product in products:
+        price_row = prices.get(product.get("productId"))
+        key = variant_key_for_product(product, price_row)
+        if key is None:
+            continue
+        card[f"variants_{key}"] = True
+        low = price_row.get("lowPrice") if price_row else None
+        mid = price_row.get("midPrice") if price_row else None
+        high = price_row.get("highPrice") if price_row else None
+        market = price_row.get("marketPrice") if price_row else None
+        _set_if_column(card, f"price_tcg_{key}_low", low)
+        _set_if_column(card, f"price_tcg_{key}_mid", mid)
+        _set_if_column(card, f"price_tcg_{key}_high", high)
+        _set_if_column(card, f"price_tcg_{key}_market", market)
+        if key == "normal":
+            normal_product = product
+            card["price_market"] = market
+            card["price_low"] = low
+
+    # Name + image: prefer the normal/base product, else the first product.
+    base = normal_product or (products[0] if products else {})
+    card["name"] = _strip_variant_suffix(base.get("name", "")) or tcg_card_id
+    image = base.get("imageUrl")
+    card["images_small"] = image
+    card["images_large"] = image
+    return card
