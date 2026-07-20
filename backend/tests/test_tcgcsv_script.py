@@ -1,4 +1,5 @@
 import unittest
+import sys
 
 try:
     from sqlalchemy import create_engine
@@ -41,3 +42,18 @@ class BackfillScriptTests(unittest.TestCase):
         results = backfill_tcgcsv.run(db, all_short_ja=True, dry_run=False, client=_FakeClient())
         self.assertEqual(sum(r["inserted"] for r in results), 1)
         self.assertEqual(db.query(Card).count(), 1)
+
+    def test_apply_without_yes_returns_2_and_never_opens_db(self):
+        # If the guard is bypassed, SessionLocal would be called — make that an explicit failure.
+        orig_argv = sys.argv
+        orig_session = backfill_tcgcsv.SessionLocal
+        def _boom():
+            raise AssertionError("SessionLocal must NOT be opened when --apply is used without --yes")
+        backfill_tcgcsv.SessionLocal = _boom
+        sys.argv = ["backfill_tcgcsv", "--apply", "--set", "SV4a_ja"]
+        try:
+            rc = backfill_tcgcsv.main()
+        finally:
+            sys.argv = orig_argv
+            backfill_tcgcsv.SessionLocal = orig_session
+        self.assertEqual(rc, 2)
