@@ -214,6 +214,7 @@ def apply_backfill(db: Session, set_row: Set, *, dry_run: bool = True,
             continue
         to_insert_count += 1
         if inserted_so_far + to_insert_count > total_cap:
+            db.rollback()
             raise tcgcsv_client.TCGCSVError(
                 f"total insert cap {total_cap} reached while backfilling {set_row.id}; aborting")
         if not dry_run:

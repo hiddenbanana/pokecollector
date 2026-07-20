@@ -61,3 +61,11 @@ class ApplyBackfillTests(unittest.TestCase):
         db, client = self._setup(numbers=tuple(range(148, 158)))
         with self.assertRaises(bf.tcgcsv_client.TCGCSVError):
             bf.apply_backfill(db, db.query(Set).first(), dry_run=False, per_set_cap=5, client=client)
+
+    def test_total_cap_midloop_leaves_no_dangling_rows(self):
+        db, client = self._setup(numbers=(148, 149, 150))
+        with self.assertRaises(bf.tcgcsv_client.TCGCSVError):
+            bf.apply_backfill(db, db.query(Set).first(), dry_run=False, total_cap=1, client=client)
+        # Nothing from the aborted call may survive a later unrelated commit.
+        db.commit()
+        self.assertEqual(db.query(Card).count(), 0)
