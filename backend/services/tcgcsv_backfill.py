@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from models import Card, Set
 from services import tcgcsv_client
+from services.card_upsert import upsert_card
 
 logger = logging.getLogger(__name__)
 
@@ -185,3 +186,40 @@ def plan_backfill(db: Session, set_row: Set, *, client=tcgcsv_client) -> Backfil
             continue
         plan.cards.append(build_borrowed_card(set_row, number3, grouped[number3], prices))
     return plan
+
+
+def apply_backfill(db: Session, set_row: Set, *, dry_run: bool = True,
+                   per_set_cap: int = DEFAULT_PER_SET_CAP, total_cap: int = DEFAULT_TOTAL_CAP,
+                   inserted_so_far: int = 0, client=tcgcsv_client) -> dict:
+    plan = plan_backfill(db, set_row, client=client)
+    result = {
+        "set": set_row.id, "planned": len(plan.cards), "inserted": 0,
+        "skipped_existing": 0, "skipped_reason": plan.skipped_reason, "dry_run": dry_run,
+    }
+    if plan.skipped_reason or not plan.cards:
+        return result
+
+    if len(plan.cards) > per_set_cap:
+        raise tcgcsv_client.TCGCSVError(
+            f"{set_row.id}: {len(plan.cards)} planned exceeds per-set cap {per_set_cap}; aborting")
+
+    existing_ids = {
+        r[0] for r in db.query(Card.id).filter(
+            Card.id.in_([c["id"] for c in plan.cards])).all()
+    }
+    to_insert_count = 0
+    for card in plan.cards:
+        if card["id"] in existing_ids:
+            result["skipped_existing"] += 1
+            continue
+        to_insert_count += 1
+        if inserted_so_far + to_insert_count > total_cap:
+            raise tcgcsv_client.TCGCSVError(
+                f"total insert cap {total_cap} reached while backfilling {set_row.id}; aborting")
+        if not dry_run:
+            upsert_card(db, card)
+            result["inserted"] += 1
+
+    if not dry_run and result["inserted"]:
+        db.commit()
+    return result
