@@ -26,6 +26,9 @@ def upsert_card(db: Session, card_data: dict) -> Card:
     """Insert or update a card row consistently across sync and API flows."""
     existing = db.query(Card).filter(Card.id == card_data["id"]).first()
     card_data["updated_at"] = datetime.datetime.utcnow()
+    # A native payload never carries a provider tag; treat its absence as "native"
+    # so a later native sync clears a borrowed row's data_source_provider in place.
+    card_data.setdefault("data_source_provider", None)
     _apply_set_digital_flag(db, card_data)
     preserve_existing_prices_for_invalid_update(card_data, existing)
     has_api_image = bool(card_data.get("images_small") or card_data.get("images_large"))
