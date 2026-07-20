@@ -2,6 +2,7 @@ import unittest
 
 try:
     from services import tcgcsv_backfill as bf
+    from models import Card
     DEPS = True
 except ModuleNotFoundError:
     DEPS = False
@@ -56,3 +57,15 @@ class BuildBorrowedCardTests(unittest.TestCase):
         self.assertEqual(card["price_low"], 0.01)
         # image comes from the base (normal) product
         self.assertEqual(card["images_small"], "https://tcgplayer-cdn.tcgplayer.com/product/567563_200w.jpg")
+
+    def test_card_dict_only_uses_real_columns(self):
+        card = self._card162()
+        # reverse/holo have no _high column; the guard must drop it.
+        self.assertNotIn("price_tcg_reverse_high", card)
+        # The strongest guard: the dict must be constructable as a real Card
+        # (upsert_card does Card(**card_data)); an unknown column key would raise TypeError here.
+        Card(**card)  # must not raise
+
+    def test_strip_variant_suffix(self):
+        self.assertEqual(bf._strip_variant_suffix("Munkidori (Mirror Holofoil)"), "Munkidori")
+        self.assertEqual(bf._strip_variant_suffix("Letter of Encouragement"), "Letter of Encouragement")
