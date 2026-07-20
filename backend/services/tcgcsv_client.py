@@ -12,6 +12,12 @@ import httpx
 JAPAN_CATEGORY_ID = 85
 _BASE_URL = "https://tcgcsv.com/tcgplayer"
 _TIMEOUT_SECONDS = 20
+# tcgcsv.com is Cloudflare-fronted and returns 401 to the default httpx
+# User-Agent (python-httpx/*). A browser-like UA is required to reach the JSON.
+_DEFAULT_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (compatible; pokecollector/1.0; +https://github.com/hiddenbanana/pokecollector)",
+    "Accept": "application/json",
+}
 
 
 class TCGCSVError(Exception):
@@ -21,7 +27,7 @@ class TCGCSVError(Exception):
 def _get_json(path: str) -> dict:
     url = f"{_BASE_URL}/{path}"
     try:
-        resp = httpx.get(url, timeout=_TIMEOUT_SECONDS)
+        resp = httpx.get(url, timeout=_TIMEOUT_SECONDS, headers=_DEFAULT_HEADERS)
         resp.raise_for_status()
         return resp.json()
     except (httpx.HTTPError, ValueError) as exc:

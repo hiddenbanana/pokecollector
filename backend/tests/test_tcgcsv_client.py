@@ -45,7 +45,7 @@ class TCGCSVClientTests(unittest.TestCase):
     def test_http_status_error_wrapped(self):
         import httpx
         url = "https://tcgcsv.com/tcgplayer/85/groups"
-        def fake_get(u, timeout=None):
+        def fake_get(u, timeout=None, headers=None):
             return httpx.Response(status_code=500, request=httpx.Request("GET", url))
         orig_get = httpx.get
         httpx.get = fake_get
@@ -54,3 +54,22 @@ class TCGCSVClientTests(unittest.TestCase):
                 tcgcsv_client._get_json("85/groups")
         finally:
             httpx.get = orig_get
+
+    def test_sends_browser_user_agent(self):
+        # tcgcsv.com (Cloudflare) returns 401 to the default httpx User-Agent,
+        # so _get_json MUST send a browser-like UA. Capture what is sent.
+        import httpx
+        captured = {}
+        def fake_get(u, timeout=None, headers=None):
+            captured["headers"] = headers or {}
+            return httpx.Response(status_code=200, json={"results": []},
+                                  request=httpx.Request("GET", u))
+        orig_get = httpx.get
+        httpx.get = fake_get
+        try:
+            tcgcsv_client._get_json("85/groups")
+        finally:
+            httpx.get = orig_get
+        ua = captured["headers"].get("User-Agent", "")
+        self.assertTrue(ua, "no User-Agent header sent")
+        self.assertNotIn("python-httpx", ua.lower())
