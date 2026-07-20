@@ -7,11 +7,7 @@ single _get_json seam so tests can stub it.
 
 from __future__ import annotations
 
-import logging
-
 import httpx
-
-logger = logging.getLogger(__name__)
 
 JAPAN_CATEGORY_ID = 85
 _BASE_URL = "https://tcgcsv.com/tcgplayer"
@@ -28,7 +24,7 @@ def _get_json(path: str) -> dict:
         resp = httpx.get(url, timeout=_TIMEOUT_SECONDS)
         resp.raise_for_status()
         return resp.json()
-    except (httpx.RequestError, ValueError) as exc:
+    except (httpx.HTTPError, ValueError) as exc:
         raise TCGCSVError(f"TCGCSV request failed for {url}: {exc}") from exc
 
 

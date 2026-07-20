@@ -41,3 +41,16 @@ class TCGCSVClientTests(unittest.TestCase):
         tcgcsv_client._get_json = lambda path: {}
         with self.assertRaises(tcgcsv_client.TCGCSVError):
             tcgcsv_client.list_japan_groups()
+
+    def test_http_status_error_wrapped(self):
+        import httpx
+        url = "https://tcgcsv.com/tcgplayer/85/groups"
+        def fake_get(u, timeout=None):
+            return httpx.Response(status_code=500, request=httpx.Request("GET", url))
+        orig_get = httpx.get
+        httpx.get = fake_get
+        try:
+            with self.assertRaises(tcgcsv_client.TCGCSVError):
+                tcgcsv_client._get_json("85/groups")
+        finally:
+            httpx.get = orig_get
