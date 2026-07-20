@@ -10,6 +10,12 @@ from __future__ import annotations
 import logging
 import re
 from collections import defaultdict
+from dataclasses import dataclass, field
+
+from sqlalchemy.orm import Session
+
+from models import Card, Set
+from services import tcgcsv_client
 
 logger = logging.getLogger(__name__)
 
@@ -131,3 +137,51 @@ def build_borrowed_card(set_row, number3: str, products: list[dict], prices: dic
     card["images_small"] = image
     card["images_large"] = image
     return card
+
+
+@dataclass
+class BackfillPlan:
+    set_db_id: str
+    tcg_set_id: str
+    cards: list[dict] = field(default_factory=list)
+    skipped_reason: str | None = None
+
+
+def _native_numbers(db: Session, tcg_set_id: str, lang: str) -> set[str]:
+    rows = db.query(Card.number).filter(
+        Card.set_id == tcg_set_id,
+        Card.lang == lang,
+        Card.data_source_provider.is_(None),
+    ).all()
+    return {str(r[0]) for r in rows if r[0] is not None}
+
+
+def plan_backfill(db: Session, set_row: Set, *, client=tcgcsv_client) -> BackfillPlan:
+    plan = BackfillPlan(set_db_id=set_row.id, tcg_set_id=set_row.tcg_set_id)
+    lang = set_row.lang or "en"
+    abbrev = str(set_row.tcg_set_id or "").strip().upper()
+    try:
+        groups = client.list_japan_groups()
+    except tcgcsv_client.TCGCSVError as exc:
+        plan.skipped_reason = f"TCGCSV groups unavailable: {exc}"
+        return plan
+
+    group_id = groups.get(abbrev)
+    if group_id is None:
+        plan.skipped_reason = f"no TCGplayer Japan group aligned to set id {set_row.tcg_set_id!r}"
+        return plan
+
+    try:
+        products = client.get_group_products(group_id)
+        prices = client.get_group_prices(group_id)
+    except tcgcsv_client.TCGCSVError as exc:
+        plan.skipped_reason = f"TCGCSV products/prices unavailable for {abbrev}: {exc}"
+        return plan
+
+    native = _native_numbers(db, set_row.tcg_set_id, lang)
+    grouped = group_products_by_number(products)
+    for number3 in sorted(grouped, key=lambda s: int(s)):
+        if number3 in native:
+            continue
+        plan.cards.append(build_borrowed_card(set_row, number3, grouped[number3], prices))
+    return plan
