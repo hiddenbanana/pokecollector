@@ -1,9 +1,11 @@
 from fastapi import APIRouter, HTTPException, Depends, BackgroundTasks
+from pydantic import BaseModel
 from api.auth import get_current_user
 from sqlalchemy.orm import Session
 from database import get_db
 from models import SyncLog, User
 from services.sync_service import perform_sync, perform_price_sync
+from scripts.backfill_tcgcsv import run as run_tcgcsv_backfill
 import datetime
 import logging
 
@@ -38,6 +40,25 @@ def _sync_log_payload(sync_log: SyncLog | None):
         "sync_type": sync_log.sync_type,
         "error_message": sync_log.error_message,
     }
+
+
+class JapaneseBackfillRequest(BaseModel):
+    set_id: str | None = None
+    all_short_ja: bool = False
+    apply: bool = False
+
+
+@router.post("/backfill-japanese")
+def backfill_japanese(payload: JapaneseBackfillRequest,
+                      db: Session = Depends(get_db),
+                      current_user: User = Depends(get_current_user)):
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    if not payload.set_id and not payload.all_short_ja:
+        raise HTTPException(status_code=400, detail="Provide set_id or all_short_ja")
+    results = run_tcgcsv_backfill(
+        db, set_id=payload.set_id, all_short_ja=payload.all_short_ja, dry_run=not payload.apply)
+    return {"results": results}
 
 
 @router.post("/")

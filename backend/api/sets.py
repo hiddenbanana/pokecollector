@@ -280,6 +280,7 @@ def get_set_checklist(
             "images_large": card.images_large,
             "image_source_lang": getattr(card, "image_source_lang", None),
             "data_source_lang": getattr(card, "data_source_lang", None),
+            "data_source_provider": getattr(card, "data_source_provider", None),
             "price_source_lang": getattr(card, "price_source_lang", None),
             "owned": summary["owned"],
             "owned_quantity": qty,
