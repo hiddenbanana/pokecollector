@@ -1,6 +1,7 @@
 import clsx from 'clsx'
 import { useSettings } from '../contexts/SettingsContext'
 import { tcgdexLanguageLabel } from '../utils/tcgdexLanguages'
+import { providerLabel } from '../utils/providerLabel'
 
 const sourceLabel = (lang) => (lang ? tcgdexLanguageLabel(lang) : '')
 
@@ -11,7 +12,8 @@ export default function FallbackBadges({ card, className = '', compact = false, 
   const priceLang = card.price_source_lang
   const imageLang = card.image_source_lang
   const hasCustomImage = Boolean(card.custom_image_url) && !(card.images_small || card.images_large || card.images?.small || card.images?.large || card.image)
-  if (!dataLang && !priceLang && !imageLang && !hasCustomImage) return null
+  const provider = card.data_source_provider
+  if (!dataLang && !priceLang && !imageLang && !hasCustomImage && !provider) return null
 
   const overlay = variant === 'overlay'
   const baseClass = compact
@@ -33,6 +35,9 @@ export default function FallbackBadges({ card, className = '', compact = false, 
     tone === 'customImage' && (overlay
       ? 'bg-violet-950/95 text-violet-50 border border-violet-200/80'
       : 'bg-violet-500/15 text-violet-300 border border-violet-500/30'),
+    tone === 'provider' && (overlay
+      ? 'bg-emerald-950/95 text-emerald-50 border border-emerald-200/80'
+      : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'),
   )
 
   return (
@@ -43,6 +48,14 @@ export default function FallbackBadges({ card, className = '', compact = false, 
           title={t('fallback.dataFrom').replace('{lang}', sourceLabel(dataLang))}
         >
           {t('fallback.data')} {sourceLabel(dataLang)}
+        </span>
+      )}
+      {provider && (
+        <span
+          className={badgeClass('provider')}
+          title={`Card data via ${providerLabel(provider)}`}
+        >
+          {providerLabel(provider)}
         </span>
       )}
       {priceLang && (
