@@ -73,6 +73,7 @@ class Card(Base):
     images_large = Column(String)
     image_source_lang = Column(String, nullable=True)  # Set when images are copied from another TCGdex language
     data_source_lang = Column(String, nullable=True)   # Set when metadata is copied from another TCGdex language
+    data_source_provider = Column(String, nullable=True)  # 'tcgplayer' when a whole row is borrowed from an external provider; NULL = native
     custom_image_url = Column(String, nullable=True)   # Manual temporary fallback while TCGdex has no image
     is_custom = Column(Boolean, default=False)
     is_digital = Column(Boolean, default=False)
