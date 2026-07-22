@@ -76,6 +76,25 @@ class GetCardImageFallbackTests(unittest.TestCase):
         self.assertEqual(response.status_code, 307)
         self.assertEqual(called, [])
 
+    def test_consecutive_requests_only_search_network_once(self):
+        calls = []
+
+        def fake_search(set_name, number):
+            calls.append(1)
+            return []
+
+        pokemontcg_fallback._search_cards = fake_search
+
+        response = images.get_card_image(card_id="base1-4_en", size="large", db=self.db)
+        self.assertEqual(response.status_code, 307)
+        self.assertEqual(response.headers["location"], "/cardback.jpg")
+        self.assertEqual(len(calls), 1)
+
+        response2 = images.get_card_image(card_id="base1-4_en", size="large", db=self.db)
+        self.assertEqual(response2.status_code, 307)
+        self.assertEqual(response2.headers["location"], "/cardback.jpg")
+        self.assertEqual(len(calls), 1)
+
     def test_existing_custom_image_url_skips_lookup(self):
         card = self.db.query(Card).filter(Card.id == "base1-4_en").first()
         card.custom_image_url = "https://existing/manual.png"

@@ -47,6 +47,25 @@ class SearchCardsTests(unittest.TestCase):
         finally:
             httpx.get = orig_get
 
+    def test_quote_in_set_name_and_number_stripped_from_query(self):
+        import httpx
+
+        captured = {}
+
+        def fake_get(url, params=None, timeout=None):
+            captured["params"] = params
+            return httpx.Response(status_code=200, json={"data": []}, request=httpx.Request("GET", url))
+
+        orig_get = httpx.get
+        httpx.get = fake_get
+        try:
+            pokemontcg_fallback._real_search_cards('Team "Rocket" Set', '4"')
+        finally:
+            httpx.get = orig_get
+
+        query = captured["params"]["q"]
+        self.assertEqual(query, 'set.name:"Team Rocket Set" number:"4"')
+
 
 @unittest.skipUnless(DEPS, "backend modules not importable in this environment")
 class TryPokemonTCGFallbackTests(unittest.TestCase):

@@ -26,6 +26,10 @@ class PokemonTCGError(Exception):
 
 
 def _real_search_cards(set_name: str, number: str) -> list[dict]:
+    # Strip literal quotes so they can't break out of the Lucene phrase query
+    # below; a stray `"` would otherwise silently corrupt the query syntax.
+    set_name = set_name.replace('"', "")
+    number = number.replace('"', "")
     query = f'set.name:"{set_name}" number:"{number}"'
     try:
         resp = httpx.get(f"{_BASE_URL}/cards", params={"q": query}, timeout=_TIMEOUT_SECONDS)
