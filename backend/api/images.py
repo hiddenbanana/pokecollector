@@ -10,6 +10,7 @@ from database import get_db
 from models import Card, ImageCache, Set, Setting
 from services.card_visibility import get_configured_sync_languages, get_pinned_set_language_pairs
 from services.image_url_security import validate_public_https_image_url
+from services.pokemontcg_fallback import try_pokemontcg_fallback
 from services.tcgdex_languages import english_fallback_languages, strip_lang_suffix
 
 router = APIRouter()
@@ -163,6 +164,8 @@ def get_card_image(card_id: str, size: str, db: Session = Depends(get_db)):
     # Manual image URLs are temporary fallbacks only. If any API image is
     # available, prefer that API image over the custom URL.
     url = requested_url or alternate_api_url or card.custom_image_url
+    if not url and card.lang == "en" and card.pokemontcg_checked_at is None:
+        url = try_pokemontcg_fallback(db, card)
     if not url:
         return _card_back_response()
 
