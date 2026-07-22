@@ -54,3 +54,43 @@ def _find_match(results: list[dict], name: str, number: str) -> dict | None:
         if card_number_matches(entry.get("number"), number):
             return entry
     return None
+
+
+def try_pokemontcg_fallback(db: Session, card: Card) -> str | None:
+    if card.lang != "en":
+        return None
+    if card.pokemontcg_checked_at is not None:
+        return None
+    if not card.set_id or not card.number:
+        return None
+
+    card_set = (
+        db.query(Set)
+        .filter(Set.tcg_set_id == card.set_id, Set.lang == "en")
+        .first()
+    )
+    if card_set is None or not card_set.name:
+        return None
+
+    try:
+        results = _search_cards(card_set.name, card.number)
+    except PokemonTCGError:
+        return None
+
+    match = _find_match(results, card.name, card.number)
+
+    card.pokemontcg_checked_at = datetime.datetime.utcnow()
+
+    if match is None:
+        db.commit()
+        return None
+
+    images = match.get("images") or {}
+    image_url = images.get("large") or images.get("small")
+    if not image_url:
+        db.commit()
+        return None
+
+    card.custom_image_url = image_url
+    db.commit()
+    return image_url
