@@ -549,6 +549,22 @@ def parse_card_for_db(card_data: Dict, default_set_id: Optional[str] = None, lan
     except (TypeError, ValueError):
         retreat = None
 
+    variant_normal = variants.get("normal") if variants else ("normal" in variant_types or None)
+    variant_reverse = variants.get("reverse") if variants else ("reverse" in variant_types or None)
+    variant_holo = variants.get("holo") if variants else ("holo" in variant_types or None)
+    variant_first_edition = variants.get("firstEdition") if variants else ("firstedition" in variant_types or None)
+
+    # TCGdex sometimes has no variant data at all for a card (seen on promo
+    # sets); every physical card has at least a Normal print.
+    if not any((variant_normal, variant_reverse, variant_holo, variant_first_edition)):
+        variant_normal = True
+
+    # A "Rare Holo" rarity is self-contradictory without a Holo print - some
+    # sets (e.g. col1, gym1) are missing that flag in TCGdex's data.
+    rarity = card_data.get("rarity") or ""
+    if not variant_holo and "holo" in rarity.casefold():
+        variant_holo = True
+
     subtypes = card_data.get("subtypes")
     if subtypes is None:
         subtypes = [
@@ -595,10 +611,10 @@ def parse_card_for_db(card_data: Dict, default_set_id: Optional[str] = None, lan
         "cardmarket_products": cardmarket_products,
         "retreat": retreat,
         "playable_fingerprint": playable_fingerprint(card_data),
-        "variants_normal": variants.get("normal") if variants else ("normal" in variant_types or None),
-        "variants_reverse": variants.get("reverse") if variants else ("reverse" in variant_types or None),
-        "variants_holo": variants.get("holo") if variants else ("holo" in variant_types or None),
-        "variants_first_edition": variants.get("firstEdition") if variants else ("firstedition" in variant_types or None),
+        "variants_normal": variant_normal,
+        "variants_reverse": variant_reverse,
+        "variants_holo": variant_holo,
+        "variants_first_edition": variant_first_edition,
         "price_source_lang": None,
         **prices,
     }

@@ -112,6 +112,48 @@ class PokedexMetadataTests(unittest.TestCase):
         self.assertIsNone(parsed["dex_ids"])
         self.assertIsNone(parsed["cardmarket_products"])
 
+    def test_card_with_no_variant_data_defaults_to_normal(self):
+        # TCGdex sometimes returns all-false variants for a card (seen on
+        # promo sets like swshp/cel25) even though every physical card has
+        # at least a Normal print.
+        parsed = parse_card_for_db({
+            "id": "hgss4-10",
+            "localId": "10",
+            "name": "Spiritomb",
+            "category": "Pokemon",
+            "rarity": "Rare Holo",
+            "variants": {"normal": False, "reverse": False, "holo": False, "firstEdition": False},
+        }, lang="en")
+        self.assertTrue(parsed["variants_normal"])
+
+    def test_rare_holo_rarity_without_holo_flag_defaults_holo_true(self):
+        # "Rare Holo" is self-contradictory if variants_holo is false -
+        # TCGdex is missing data for some sets (col1, gym1).
+        parsed = parse_card_for_db({
+            "id": "gym1-1",
+            "localId": "1",
+            "name": "Blaine's Charizard",
+            "category": "Pokemon",
+            "rarity": "Rare Holo",
+            "variants": {"normal": False, "reverse": False, "holo": False, "firstEdition": False},
+        }, lang="en")
+        self.assertTrue(parsed["variants_holo"])
+
+    def test_real_variant_data_is_not_overridden(self):
+        # A Common with genuine Normal + Reverse data (and no Holo print)
+        # must not be touched by the fallback.
+        parsed = parse_card_for_db({
+            "id": "sv02-034",
+            "localId": "034",
+            "name": "Fuecoco",
+            "category": "Pokemon",
+            "rarity": "Common",
+            "variants": {"normal": True, "reverse": True, "holo": False, "firstEdition": False},
+        }, lang="en")
+        self.assertTrue(parsed["variants_normal"])
+        self.assertTrue(parsed["variants_reverse"])
+        self.assertFalse(parsed["variants_holo"])
+
 
 class PokedexAggregationTests(unittest.TestCase):
     def setUp(self):
