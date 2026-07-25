@@ -378,7 +378,6 @@ export default function Settings() {
     return () => clearTimeout(timer)
   }, [publicHandle])
 
-
   const [telegramBotToken, setTelegramBotToken] = useState('')
   const [telegramBotTokenDirty, setTelegramBotTokenDirty] = useState(false)
   const [telegramChatId, setTelegramChatId] = useState('')
