@@ -8,7 +8,7 @@ import {
   getSetting, setSetting, getTelegramStatus, saveSettings, setAuthMode,
   getUsers, createUser, updateUser, deleteUser, changePassword, changeAvatar, changeUsername,
   getContributors, getSupporters, getRescueDonations, getCustomMatches, downloadDebugLog,
-  getProfile, updateProfile, checkHandleAvailable,
+  getProfile, updateProfile,
 } from '../api/client'
 import api from '../api/client'
 import { useAuth } from '../contexts/AuthContext'
@@ -64,13 +64,17 @@ function SettingsRow({ label, description, children, last }) {
   )
 }
 
-function Toggle({ value, onChange }) {
+function Toggle({ value, onChange, label, disabled = false }) {
   return (
     <button
+      type="button"
       onClick={() => onChange(!value)}
+      disabled={disabled}
       className={`relative w-11 h-6 rounded-full transition-colors duration-200 ${
         value ? 'bg-brand-red' : 'bg-bg-elevated border border-border'
-      }`}
+      } ${disabled ? 'cursor-not-allowed opacity-50' : ''}`}
+      aria-pressed={value}
+      aria-label={label}
     >
       <span
         className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform duration-200 ${
@@ -300,6 +304,7 @@ export default function Settings() {
   const navigate = useNavigate()
   const { user, updateCurrentUser, multiUser } = useAuth()
   const { settings, updateSettings, t, pricePrimaryField, exchangeRate } = useSettings()
+  const publicProfilesEnabled = settings.public_profiles_enabled === 'true'
   const { theme, setTheme, themes } = useTheme()
   const [activeTab, setActiveTab] = useState('general')
 
@@ -351,11 +356,10 @@ export default function Settings() {
   })
 
   // Public profile
-  const [publicHandle, setPublicHandle] = useState('')
   const [profilePublic, setProfilePublic] = useState(false)
   const [publicShowValues, setPublicShowValues] = useState(false)
   const [profileDirty, setProfileDirty] = useState(false)
-  const [handleStatus, setHandleStatus] = useState(null)
+  const [publicFeatureSaving, setPublicFeatureSaving] = useState(false)
 
   const { data: profileData } = useQuery({
     queryKey: ['profile'],
@@ -364,19 +368,11 @@ export default function Settings() {
 
   useEffect(() => {
     if (profileData && !profileDirty) {
-      setPublicHandle(profileData.public_handle || '')
       setProfilePublic(!!profileData.is_profile_public)
       setPublicShowValues(!!profileData.public_show_values)
     }
-  }, [profileData])
+  }, [profileData, profileDirty])
 
-  useEffect(() => {
-    if (!publicHandle) { setHandleStatus(null); return }
-    const timer = setTimeout(() => {
-      checkHandleAvailable(publicHandle).then(setHandleStatus).catch(() => setHandleStatus(null))
-    }, 400)
-    return () => clearTimeout(timer)
-  }, [publicHandle])
 
   const [telegramBotToken, setTelegramBotToken] = useState('')
   const [telegramBotTokenDirty, setTelegramBotTokenDirty] = useState(false)
@@ -481,6 +477,8 @@ export default function Settings() {
     onSuccess: (data) => {
       queryClient.setQueryData(['profile'], data)
       queryClient.invalidateQueries({ queryKey: ['leaderboard'] })
+      setProfilePublic(!!data.is_profile_public)
+      setPublicShowValues(!!data.public_show_values)
       setProfileDirty(false)
       toast.success(t('settings.saved'))
     },
@@ -489,17 +487,40 @@ export default function Settings() {
 
   const savePublicProfile = () => {
     profileMutation.mutate({
-      public_handle: publicHandle || null,
       is_profile_public: profilePublic,
       public_show_values: publicShowValues,
     })
   }
 
+  const publicHandle = profileData?.public_handle || ''
+  const publicHandleError = profileData?.public_handle_error || ''
   const publicProfileUrl = publicHandle ? `${window.location.origin}/u/${publicHandle}` : ''
+  const publicProfileSaveDisabled = profileMutation.isPending || (profilePublic && !publicHandle)
 
-  const copyPublicProfileUrl = () => {
-    navigator.clipboard.writeText(publicProfileUrl)
-    toast.success(t('settings.linkCopied'))
+  const handlePublicProfilesToggle = async (enabled) => {
+    setPublicFeatureSaving(true)
+    try {
+      await updateSettings({ public_profiles_enabled: enabled ? 'true' : 'false' })
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['profile'] }),
+        queryClient.invalidateQueries({ queryKey: ['binders'] }),
+        queryClient.invalidateQueries({ queryKey: ['leaderboard'] }),
+      ])
+      toast.success(t('settings.saved'))
+    } catch {
+      toast.error(t('settings.saveFailed'))
+    } finally {
+      setPublicFeatureSaving(false)
+    }
+  }
+
+  const copyPublicProfileUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(publicProfileUrl)
+      toast.success(t('settings.linkCopied'))
+    } catch {
+      toast.error(t('settings.linkCopyFailed'))
+    }
   }
 
   const isRunning = syncStatus?.is_running || syncStatus?.is_price_sync_running || syncMutation.isPending || allPriceSyncMutation.isPending
@@ -640,10 +661,12 @@ export default function Settings() {
     mutationFn: (username) => changeUsername(username),
     onSuccess: (updatedUser) => {
       updateCurrentUser(updatedUser)
+      queryClient.invalidateQueries({ queryKey: ['profile'] })
+      queryClient.invalidateQueries({ queryKey: ['leaderboard'] })
       setEditingUsername(false)
       toast.success(t('common.saved'))
     },
-    onError: () => toast.error(t('common.error')),
+    onError: (error) => toast.error(error.response?.data?.detail || t('common.error')),
   })
 
   const handleAvatarSelect = (avatarId) => {
@@ -748,33 +771,57 @@ export default function Settings() {
           </section>
 
           {/* ── PUBLIC PROFILE ── */}
-          <section className="space-y-1">
+          {(user?.role === 'admin' || publicProfilesEnabled) && <section className="space-y-1">
             <SectionHeader title={t('settings.sectionPublicProfile')} />
             <SettingsCard>
-              <SettingsRow label={t('settings.publicHandle')} description={t('settings.publicHandleDesc')}>
-                <div className="flex flex-col items-end gap-1 w-full sm:w-56">
-                  <input
-                    type="text"
-                    value={publicHandle}
-                    onChange={(e) => { setPublicHandle(e.target.value.toLowerCase()); setProfileDirty(true) }}
-                    placeholder="ash-ketchum"
-                    className="input text-xs font-mono w-full"
-                    maxLength={32}
+              {user?.role === 'admin' && (
+                <SettingsRow
+                  label={t('settings.publicProfilesGlobal')}
+                  description={publicProfilesEnabled
+                    ? t('settings.publicProfilesGlobalEnabledDesc')
+                    : t('settings.publicProfilesGlobalDisabledDesc')}
+                  last={!publicProfilesEnabled}
+                >
+                  <Toggle
+                    value={publicProfilesEnabled}
+                    onChange={handlePublicProfilesToggle}
+                    label={t('settings.publicProfilesGlobal')}
+                    disabled={publicFeatureSaving}
                   />
-                  {handleStatus && (
-                    <span className={`text-[11px] font-semibold ${handleStatus.available ? 'text-green' : 'text-brand-red'}`}>
-                      {handleStatus.available ? t('settings.handleAvailable') : (handleStatus.reason || t('settings.handleTaken'))}
+                </SettingsRow>
+              )}
+              {publicProfilesEnabled && <SettingsRow label={t('settings.publicTrainerName')} description={t('settings.publicTrainerNameDesc')}>
+                <div className="flex w-full flex-col items-end gap-1 sm:w-64">
+                  <span className="w-full truncate rounded-lg border border-border bg-bg-primary px-3 py-2 text-xs font-semibold text-text-primary">
+                    {profileData?.trainer_name || user?.username || t('settings.username')}
+                  </span>
+                  {publicProfileUrl && (
+                    <span className="w-full truncate text-right font-mono text-[10px] text-text-muted">
+                      {publicProfileUrl}
+                    </span>
+                  )}
+                  {publicHandleError && (
+                    <span className="w-full text-right text-[11px] font-semibold text-brand-red">
+                      {publicHandleError}
                     </span>
                   )}
                 </div>
-              </SettingsRow>
-              <SettingsRow label={t('settings.publicProfileToggle')} description={t('settings.publicProfileToggleDesc')}>
-                <Toggle value={profilePublic} onChange={(val) => { setProfilePublic(val); setProfileDirty(true) }} />
-              </SettingsRow>
-              <SettingsRow label={t('settings.publicShowValues')} description={t('settings.publicShowValuesDesc')} last={!(profilePublic && publicHandle)}>
-                <Toggle value={publicShowValues} onChange={(val) => { setPublicShowValues(val); setProfileDirty(true) }} />
-              </SettingsRow>
-              {profilePublic && publicHandle && (
+              </SettingsRow>}
+              {publicProfilesEnabled && <SettingsRow label={t('settings.publicProfileToggle')} description={t('settings.publicProfileToggleDesc')}>
+                <Toggle
+                  value={profilePublic}
+                  onChange={(val) => { setProfilePublic(val); setProfileDirty(true) }}
+                  label={t('settings.publicProfileToggle')}
+                />
+              </SettingsRow>}
+              {publicProfilesEnabled && <SettingsRow label={t('settings.publicShowValues')} description={t('settings.publicShowValuesDesc')} last={!(profilePublic && publicHandle)}>
+                <Toggle
+                  value={publicShowValues}
+                  onChange={(val) => { setPublicShowValues(val); setProfileDirty(true) }}
+                  label={t('settings.publicShowValues')}
+                />
+              </SettingsRow>}
+              {publicProfilesEnabled && profilePublic && publicHandle && (
                 <SettingsRow label={t('settings.publicProfileLink')} description={publicProfileUrl} last>
                   <button
                     type="button"
@@ -787,16 +834,16 @@ export default function Settings() {
                 </SettingsRow>
               )}
             </SettingsCard>
-            <div className="flex justify-end px-1">
+            {publicProfilesEnabled && <div className="flex justify-end px-1">
               <button
                 onClick={savePublicProfile}
-                disabled={profileMutation.isPending}
+                disabled={publicProfileSaveDisabled}
                 className="btn-primary-sm"
               >
                 {profileMutation.isPending ? t('common.saving') : t('common.save')}
               </button>
-            </div>
-          </section>
+            </div>}
+          </section>}
 
           {/* ── 2. THEME ── */}
           <section className="space-y-1">
@@ -840,6 +887,7 @@ export default function Settings() {
                 >
                   <Toggle
                     value={multiUser}
+                    label={t('settings.multiUserMode')}
                     onChange={async (val) => {
                       try {
                         await setAuthMode(val)
@@ -1049,18 +1097,21 @@ export default function Settings() {
                   <SettingsRow label={t('settings.digitalSets')} description={t('settings.digitalSetsDesc')}>
                     <Toggle
                       value={digitalSetsEnabled}
+                      label={t('settings.digitalSets')}
                       onChange={(val) => handleAdminBooleanSettingToggle('tcgdex_digital_sets_enabled', val)}
                     />
                   </SettingsRow>
                   <SettingsRow label={t('settings.crossLanguagePriceFallback')} description={t('settings.crossLanguagePriceFallbackDesc')}>
                     <Toggle
                       value={crossLanguagePriceFallback}
+                      label={t('settings.crossLanguagePriceFallback')}
                       onChange={(val) => handleAdminBooleanSettingToggle('cross_language_price_fallback', val)}
                     />
                   </SettingsRow>
                   <SettingsRow label={t('settings.crossLanguageImageFallback')} description={t('settings.crossLanguageImageFallbackDesc')}>
                     <Toggle
                       value={crossLanguageImageFallback}
+                      label={t('settings.crossLanguageImageFallback')}
                       onChange={(val) => handleAdminBooleanSettingToggle('cross_language_image_fallback', val)}
                     />
                   </SettingsRow>
@@ -1143,7 +1194,7 @@ export default function Settings() {
                     >
                       <Download size={13} /> {t('settings.debugLogDownload')}
                     </button>
-                    <Toggle value={debugModeEnabled} onChange={handleDebugModeToggle} />
+                    <Toggle value={debugModeEnabled} onChange={handleDebugModeToggle} label={t('settings.debugMode')} />
                   </div>
                 </SettingsRow>
               )}
@@ -1329,7 +1380,7 @@ export default function Settings() {
                 label={t('settings.priceAlerts')}
                 description={t('settings.priceAlertsDesc')}
               >
-                <Toggle value={priceAlertsEnabled} onChange={handlePriceAlertsToggle} />
+                <Toggle value={priceAlertsEnabled} onChange={handlePriceAlertsToggle} label={t('settings.priceAlerts')} />
               </SettingsRow>
               {priceAlertsEnabled && (
                 <SettingsRow

@@ -1,4 +1,13 @@
 import re
+import unicodedata
+from urllib.parse import quote
+
+from sqlalchemy import func
+from sqlalchemy.orm import joinedload
+
+from models import User, Binder, BinderCard, Card, Setting
+from services.card_numbers import natural_card_number_key
+from services.card_values import effective_market_price
 
 HANDLE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,28}[a-z0-9]$")
 
@@ -9,6 +18,10 @@ RESERVED_HANDLES = {
 
 
 class HandleError(ValueError):
+    pass
+
+
+class HandleConflictError(HandleError):
     pass
 
 
@@ -28,14 +41,30 @@ def validate_handle(raw: str) -> str:
     return handle
 
 
-from sqlalchemy.orm import joinedload
-
-from models import User, Binder, BinderCard, Card, UserSetting
-from services.card_numbers import natural_card_number_key
-from services.card_values import effective_market_price
+def public_handle_from_trainer_name(raw: str) -> str:
+    """Create an ASCII URL handle, normalizing common Latin diacritics."""
+    ascii_name = (
+        unicodedata.normalize("NFKD", raw or "")
+        .encode("ascii", "ignore")
+        .decode("ascii")
+        .lower()
+    )
+    handle = re.sub(r"[^a-z0-9]+", "-", ascii_name).strip("-")
+    handle = handle[:30].rstrip("-")
+    try:
+        return validate_handle(handle)
+    except HandleError as exc:
+        raise HandleError(
+            "Trainer name must produce a 3–30 character public URL using Latin letters or numbers"
+        ) from exc
 
 _DEFAULT_TRAINER_NAME = "TRAINER"
 _PRICE_FIELD = "price_trend"
+_TRAINER_NAME_HANDLE_MIGRATION_KEY = "public_trainer_name_handles_migrated"
+
+
+def _public_card_image_url(card_id: str) -> str:
+    return f"/api/images/card/{quote(card_id, safe='')}/small"
 
 
 def is_handle_available(db, handle: str, exclude_user_id: int | None = None) -> bool:
@@ -43,6 +72,62 @@ def is_handle_available(db, handle: str, exclude_user_id: int | None = None) -> 
     if exclude_user_id is not None:
         query = query.filter(User.id != exclude_user_id)
     return query.first() is None
+
+
+def assign_public_handle(db, user: User, trainer_name: str | None = None) -> str:
+    """Assign the derived trainer-name handle, rejecting reserved or conflicting URLs."""
+    handle = public_handle_from_trainer_name(trainer_name if trainer_name is not None else user.username)
+    if not is_handle_available(db, handle, exclude_user_id=user.id):
+        raise HandleConflictError("Another public profile already uses this trainer name")
+    user.public_handle = handle
+    return handle
+
+
+def migrate_public_profile_handles(db) -> dict:
+    """Replace editable legacy handles with trainer-name handles on upgrade.
+
+    Invalid or colliding profiles are disabled rather than exposed under a stale
+    URL. Users can fix their trainer name and opt in again from Settings.
+    """
+    migration_marker = db.query(Setting).filter(
+        Setting.key == _TRAINER_NAME_HANDLE_MIGRATION_KEY
+    ).first()
+    if migration_marker and str(migration_marker.value).lower() == "true":
+        return {"migrated": 0, "disabled": 0}
+
+    public_users = db.query(User).filter(
+        User.is_profile_public.is_(True)
+    ).order_by(User.id.asc()).all()
+    previous_handles = {user.id: user.public_handle for user in public_users}
+    db.query(User).update({User.public_handle: None}, synchronize_session="fetch")
+    db.flush()
+
+    migrated = 0
+    disabled = 0
+    claimed: set[str] = set()
+    for user in public_users:
+        try:
+            handle = public_handle_from_trainer_name(user.username)
+        except HandleError:
+            user.public_handle = None
+            user.is_profile_public = False
+            disabled += 1
+            continue
+        if handle in claimed:
+            user.public_handle = None
+            user.is_profile_public = False
+            disabled += 1
+            continue
+        claimed.add(handle)
+        user.public_handle = handle
+        if previous_handles.get(user.id) != handle:
+            migrated += 1
+    if migration_marker:
+        migration_marker.value = "true"
+    else:
+        db.add(Setting(key=_TRAINER_NAME_HANDLE_MIGRATION_KEY, value="true"))
+    db.commit()
+    return {"migrated": migrated, "disabled": disabled}
 
 
 def get_live_profile(db, handle: str) -> User | None:
@@ -56,10 +141,39 @@ def get_live_profile(db, handle: str) -> User | None:
 
 
 def trainer_name_for(db, user: User) -> str:
-    row = db.query(UserSetting).filter(
-        UserSetting.user_id == user.id, UserSetting.key == "trainer_name"
-    ).first()
-    return (row.value if row and row.value else _DEFAULT_TRAINER_NAME)
+    return user.username or _DEFAULT_TRAINER_NAME
+
+
+def public_profile_directory(db) -> list[dict]:
+    rows = (
+        db.query(
+            User,
+            func.count(Binder.id).label("binder_count"),
+        )
+        .outerjoin(
+            Binder,
+            (Binder.user_id == User.id)
+            & (Binder.is_public.is_(True))
+            & (Binder.binder_type == "collection"),
+        )
+        .filter(
+            User.is_profile_public.is_(True),
+            User.is_active.is_(True),
+        )
+        .group_by(User.id)
+        .order_by(User.username.asc(), User.id.asc())
+        .all()
+    )
+    return [
+        {
+            "handle": user.public_handle,
+            "trainer_name": trainer_name_for(db, user),
+            "avatar_id": user.avatar_id,
+            "binder_count": int(binder_count or 0),
+        }
+        for user, binder_count in rows
+        if user.public_handle
+    ]
 
 
 def public_collection_binders(db, user: User) -> list[Binder]:
@@ -68,6 +182,15 @@ def public_collection_binders(db, user: User) -> list[Binder]:
         Binder.is_public.is_(True),
         Binder.binder_type == "collection",
     ).order_by(Binder.created_at.asc()).all()
+
+
+def get_public_collection_binder(db, user_id: int, binder_id: int) -> Binder | None:
+    return db.query(Binder).filter(
+        Binder.id == binder_id,
+        Binder.user_id == user_id,
+        Binder.is_public.is_(True),
+        Binder.binder_type == "collection",
+    ).first()
 
 
 def _binder_cards(db, binder: Binder) -> list[BinderCard]:
@@ -86,6 +209,27 @@ def _binder_cards(db, binder: Binder) -> list[BinderCard]:
         .all()
     )
     return sorted(cards, key=_card_sort_key)
+
+
+def _binder_cards_for_binders(db, binders: list[Binder]) -> dict[int, list[BinderCard]]:
+    binder_ids = [binder.id for binder in binders]
+    if not binder_ids:
+        return {}
+    rows = (
+        db.query(BinderCard)
+        .options(
+            joinedload(BinderCard.card).joinedload(Card.set_ref),
+            joinedload(BinderCard.collection_item),
+        )
+        .filter(BinderCard.binder_id.in_(binder_ids))
+        .all()
+    )
+    grouped = {binder_id: [] for binder_id in binder_ids}
+    for row in rows:
+        grouped[row.binder_id].append(row)
+    for binder_id in grouped:
+        grouped[binder_id].sort(key=_card_sort_key)
+    return grouped
 
 
 def _card_sort_key(bc: BinderCard) -> tuple:
@@ -107,18 +251,19 @@ def _serialize_card(bc: BinderCard, show_values: bool) -> dict:
     return {
         "id": card.id,
         "name": card.name,
-        "image": card.images_small or card.images_large,
+        "image": _public_card_image_url(card.id),
         "set_name": card.set_ref.name if card.set_ref else None,
         "number": card.number,
         "rarity": card.rarity,
+        "lang": card.lang,
         "variant": variant,
         "quantity": quantity,
         "market_value": value,
     }
 
 
-def serialize_binder_summary(db, binder: Binder, show_values: bool) -> dict:
-    cards = _binder_cards(db, binder)
+def serialize_binder_summary(db, binder: Binder, show_values: bool, cards: list[BinderCard] | None = None) -> dict:
+    cards = _binder_cards(db, binder) if cards is None else cards
     unique = {bc.card_id for bc in cards}
     total_count = sum((bc.required_quantity or 1) for bc in cards)
     total_value = None
@@ -139,8 +284,8 @@ def serialize_binder_summary(db, binder: Binder, show_values: bool) -> dict:
 
 
 def serialize_binder_detail(db, binder: Binder, show_values: bool) -> dict:
-    summary = serialize_binder_summary(db, binder, show_values)
     cards = _binder_cards(db, binder)
+    summary = serialize_binder_summary(db, binder, show_values, cards=cards)
     summary["cards"] = [_serialize_card(bc, show_values) for bc in cards if bc.card]
     return summary
 
@@ -148,10 +293,14 @@ def serialize_binder_detail(db, binder: Binder, show_values: bool) -> dict:
 def serialize_profile(db, user: User) -> dict:
     show_values = bool(user.public_show_values)
     binders = public_collection_binders(db, user)
+    cards_by_binder = _binder_cards_for_binders(db, binders)
     return {
         "handle": user.public_handle,
         "trainer_name": trainer_name_for(db, user),
         "avatar_id": user.avatar_id,
         "show_values": show_values,
-        "binders": [serialize_binder_summary(db, b, show_values) for b in binders],
+        "binders": [
+            serialize_binder_summary(db, binder, show_values, cards=cards_by_binder.get(binder.id, []))
+            for binder in binders
+        ],
     }
