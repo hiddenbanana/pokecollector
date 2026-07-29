@@ -1,23 +1,18 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { useNavigate, useSearchParams } from 'react-router-dom'
+import { useLocation, useNavigate, useSearchParams } from 'react-router-dom'
 import { Check, Search } from 'lucide-react'
 import clsx from 'clsx'
 import { getPokedex } from '../api/client'
 import { useSettings } from '../contexts/SettingsContext'
 import PokeBallLoader from '../components/PokeBallLoader'
-
-const GENERATIONS = [
-  { id: 1, region: 'Kanto', range: '#001–151' },
-  { id: 2, region: 'Johto', range: '#152–251' },
-  { id: 3, region: 'Hoenn', range: '#252–386' },
-  { id: 4, region: 'Sinnoh', range: '#387–493' },
-  { id: 5, region: 'Unova', range: '#494–649' },
-  { id: 6, region: 'Kalos', range: '#650–721' },
-  { id: 7, region: 'Alola', range: '#722–809' },
-  { id: 8, region: 'Galar', range: '#810–905' },
-  { id: 9, region: 'Paldea', range: '#906–1025' },
-]
+import PokedexGenerationFilter, { POKEDEX_GENERATIONS } from '../components/PokedexGenerationFilter'
+import { getSavedListScrollPosition, isSavedPositionForLocation, useListScrollRestoration } from '../hooks/useListScrollRestoration'
+import {
+  getPokedexGeneration,
+  normalizePokedexSearchParams,
+  setPokedexGeneration,
+} from '../utils/pokedexUrlState'
 
 function SpeciesImage({ entry, name }) {
   const handleError = (event) => {
@@ -52,6 +47,8 @@ function PokemonTile({ entry, onClick, language, t }) {
   return (
     <button
       type="button"
+      id={`pokemon-${entry.dex_id}`}
+      data-scroll-anchor={`pokemon-${entry.dex_id}`}
       onClick={onClick}
       className={clsx(
         'group relative rounded-2xl border p-3 text-left transition-all hover:-translate-y-0.5 hover:shadow-lg focus:outline-none focus:ring-2 focus:ring-brand-red',
@@ -94,16 +91,32 @@ function PokemonTile({ entry, onClick, language, t }) {
 
 export default function Pokedex() {
   const navigate = useNavigate()
+  const location = useLocation()
   const [searchParams, setSearchParams] = useSearchParams()
   const { t, settings } = useSettings()
-  const requestedGeneration = Number(searchParams.get('generation'))
-  const [generation, setGeneration] = useState(
-    Number.isInteger(requestedGeneration) && requestedGeneration >= 1 && requestedGeneration <= 9
-      ? requestedGeneration
-      : null
+  // Keep the URL as the source of truth so browser Back/Forward updates both
+  // the active filter and the query without requiring the page to remount.
+  const generation = getPokedexGeneration(searchParams)
+  const searchParamsKey = searchParams.toString()
+  useEffect(() => {
+    const normalized = normalizePokedexSearchParams(new URLSearchParams(searchParamsKey))
+    if (normalized.toString() !== searchParamsKey) {
+      setSearchParams(normalized, { replace: true })
+    }
+  }, [searchParamsKey, setSearchParams])
+  // The list remounts after Back. Restore non-URL filters before its query runs
+  // so the saved Pokémon anchor is present when scroll restoration occurs.
+  const savedPosition = getSavedListScrollPosition('pokedex')
+  const savedListState = isSavedPositionForLocation(savedPosition, location)
+    ? savedPosition.listState
+    : null
+  const [status, setStatus] = useState(
+    ['all', 'owned', 'missing'].includes(savedListState?.status) ? savedListState.status : 'all'
   )
-  const [status, setStatus] = useState('all')
-  const [search, setSearch] = useState('')
+  const [search, setSearch] = useState(
+    typeof savedListState?.search === 'string' ? savedListState.search : ''
+  )
+  const listState = useMemo(() => ({ status, search }), [search, status])
   const language = settings.language === 'de' ? 'de' : 'en'
 
   const { data, isLoading, isError } = useQuery({
@@ -118,9 +131,14 @@ export default function Pokedex() {
   })
 
   const entries = data?.entries || []
+  const { saveScrollPosition, createDetailNavigationState } = useListScrollRestoration({
+    key: 'pokedex',
+    isReady: !isLoading && !isError && entries.length > 0,
+    listState,
+  })
   const grouped = useMemo(() => {
     if (generation || search.trim()) return [{ generation, entries }]
-    return GENERATIONS.map((item) => ({
+    return POKEDEX_GENERATIONS.map((item) => ({
       generation: item.id,
       entries: entries.filter((entry) => entry.generation === item.id),
     })).filter((group) => group.entries.length)
@@ -128,11 +146,9 @@ export default function Pokedex() {
 
   const summary = data?.summary || { total: 0, owned: 0, missing: 0 }
   const progress = summary.total ? Math.round((summary.owned / summary.total) * 100) : 0
-  const scope = generation ? GENERATIONS.find((item) => item.id === generation) : null
+  const scope = generation ? POKEDEX_GENERATIONS.find((item) => item.id === generation) : null
   const selectGeneration = (value) => {
-    setGeneration(value)
-    if (value) setSearchParams({ generation: String(value) })
-    else setSearchParams({})
+    setSearchParams(setPokedexGeneration(searchParams, value))
   }
 
   return (
@@ -170,25 +186,11 @@ export default function Pokedex() {
           />
         </label>
 
-        <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-1">
-          <button
-            type="button"
-            onClick={() => selectGeneration(null)}
-            className={clsx('whitespace-nowrap rounded-full border px-3 py-1.5 text-xs font-bold', !generation ? 'border-brand-red bg-brand-red/20 text-brand-red' : 'border-border text-text-secondary')}
-          >
-            {t('pokedex.national')}
-          </button>
-          {GENERATIONS.map((item) => (
-            <button
-              type="button"
-              key={item.id}
-              onClick={() => selectGeneration(item.id)}
-              className={clsx('whitespace-nowrap rounded-full border px-3 py-1.5 text-xs font-bold', generation === item.id ? 'border-brand-red bg-brand-red/20 text-brand-red' : 'border-border text-text-secondary')}
-            >
-              Gen {item.id} · {item.region}
-            </button>
-          ))}
-        </div>
+        <PokedexGenerationFilter
+          generation={generation}
+          onSelectGeneration={selectGeneration}
+          t={t}
+        />
 
         <div className="flex gap-2" role="group" aria-label="Ownership filter">
           {['all', 'owned', 'missing'].map((value) => (
@@ -209,7 +211,7 @@ export default function Pokedex() {
       {!isLoading && !isError && entries.length === 0 && <p className="py-12 text-center text-text-muted">{t('common.noResults')}</p>}
 
       {!isLoading && grouped.map((group) => {
-        const info = GENERATIONS.find((item) => item.id === group.generation)
+        const info = POKEDEX_GENERATIONS.find((item) => item.id === group.generation)
         return (
           <section key={group.generation || 'results'} className="space-y-3">
             {!generation && !search.trim() && info && (
@@ -227,7 +229,13 @@ export default function Pokedex() {
                   entry={entry}
                   language={language}
                   t={t}
-                  onClick={() => navigate(`/pokedex/${entry.dex_id}${generation ? `?generation=${generation}` : ''}`)}
+                  onClick={() => {
+                    const anchorId = `pokemon-${entry.dex_id}`
+                    saveScrollPosition(anchorId, listState)
+                    navigate(`/pokedex/${entry.dex_id}${generation ? `?generation=${generation}` : ''}`, {
+                      state: createDetailNavigationState(anchorId),
+                    })
+                  }}
                 />
               ))}
             </div>
