@@ -8,6 +8,7 @@ from sqlalchemy.dialects.postgresql import JSONB
 from database import Base
 
 POKEDEX_JSON = JSON(none_as_null=True).with_variant(JSONB(none_as_null=True), "postgresql")
+PORTFOLIO_CALCULATION_VERSION = 2
 
 
 class Set(Base):
@@ -76,6 +77,9 @@ class Card(Base):
     data_source_provider = Column(String, nullable=True)  # 'tcgplayer' when a whole row is borrowed from an external provider; NULL = native
     custom_image_url = Column(String, nullable=True)   # Manual temporary fallback while TCGdex has no image
     is_custom = Column(Boolean, default=False)
+    custom_owner_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True)
+    is_shared_template = Column(Boolean, default=False, nullable=False)
+    custom_source_card_id = Column(String, nullable=True, index=True)
     is_digital = Column(Boolean, default=False)
     lang = Column(String, default="en")      # TCGdex language code
     # Cardmarket EUR prices
@@ -110,6 +114,7 @@ class Card(Base):
     price_source_lang = Column(String, nullable=True)  # Set when prices are copied from another TCGdex language
     last_price_sync_attempt_at = Column(DateTime, nullable=True)
     last_price_sync_success_at = Column(DateTime, nullable=True)
+    last_metadata_enrichment_attempt_at = Column(DateTime, nullable=True, index=True)
     # Card variants from TCGdex
     variants_normal = Column(Boolean)
     variants_reverse = Column(Boolean)
@@ -130,6 +135,7 @@ class Card(Base):
     wishlist_items = relationship("WishlistItem", back_populates="card", lazy="dynamic")
     price_history = relationship("PriceHistory", back_populates="card", lazy="dynamic")
     binder_cards = relationship("BinderCard", back_populates="card", lazy="dynamic")
+    custom_owner = relationship("User", foreign_keys=[custom_owner_id])
 
 
 class User(Base):
@@ -165,6 +171,42 @@ class CollectionItem(Base):
     added_at = Column(DateTime, default=func.now())
 
     card = relationship("Card", back_populates="collection_items")
+
+
+class CollectionCardPhoto(Base):
+    """One private photograph per owner and catalogue card.
+
+    Roughly one card in fourteen — trainer kits, Japanese printings, the newest
+    energy subsets — has no TCGdex image, and the collection shows a card back
+    for it. The scanner already took a photograph of the physical card, so this
+    keeps that photo instead of discarding it on resolve.
+
+    Deliberately keyed by owner and card rather than stored on the shared card:
+
+      * `cards` is a catalogue shared by every user of the instance, and
+        `/api/images` is mounted without authentication (see api/images.py,
+        which gates on set/language visibility rather than on a user). A photo
+        stored there would be served to anyone who can reach the instance.
+      * A photograph of a card is also a photograph of whatever it was resting
+        on. That is the owner's, not the catalogue's.
+
+    All grouped collection rows for the same card share this photo. That matches
+    catalogue artwork: condition, variant, price and quantity do not create a
+    different printing. The bytes remain in a separate authenticated table so
+    ordinary collection queries only ever load a yes/no flag.
+    """
+    __tablename__ = "collection_card_photos"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    card_id = Column(String, ForeignKey("cards.id", ondelete="CASCADE"), nullable=False, index=True)
+    data = Column(LargeBinary, nullable=False)
+    content_type = Column(String, default="image/jpeg")
+    created_at = Column(DateTime, default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("user_id", "card_id", name="uq_collection_card_photo_user_card"),
+    )
 
 
 class WishlistItem(Base):
@@ -229,14 +271,17 @@ class BinderCard(Base):
     binder_id = Column(Integer, ForeignKey("binders.id"), nullable=False)
     card_id = Column(String, ForeignKey("cards.id"), nullable=False)
     collection_item_id = Column(Integer, ForeignKey("collection.id"), nullable=True)
-    required_quantity = Column(Integer, default=1)
+    required_quantity = Column(Integer, default=1, nullable=False)
     added_at = Column(DateTime, default=func.now())
 
     binder = relationship("Binder", back_populates="binder_cards")
     card = relationship("Card", back_populates="binder_cards")
     collection_item = relationship("CollectionItem")
 
-    __table_args__ = (UniqueConstraint("binder_id", "collection_item_id", name="uq_binder_collection_item"),)
+    __table_args__ = (
+        CheckConstraint("required_quantity >= 1 AND required_quantity <= 99", name="ck_binder_card_quantity_range"),
+        UniqueConstraint("binder_id", "collection_item_id", name="uq_binder_collection_item"),
+    )
 
 
 class ProductPurchase(Base):
@@ -251,8 +296,21 @@ class ProductPurchase(Base):
     sold_price = Column(Float)
     purchase_date = Column(Date, nullable=False)
     sold_date = Column(Date)
+    lifecycle_status = Column(String, nullable=False, default="sealed", server_default="sealed")
+    batch_id = Column(String)
+    image_url = Column(String)
+    cardmarket_url = Column(String)
     notes = Column(Text)
     created_at = Column(DateTime, default=func.now())
+
+    __table_args__ = (
+        Index("ix_product_purchases_user_id", "user_id"),
+        Index("ix_product_purchases_user_batch", "user_id", "batch_id"),
+        CheckConstraint(
+            "lifecycle_status IN ('sealed', 'opened', 'sold', 'review')",
+            name="ck_product_purchases_lifecycle_status",
+        ),
+    )
 
 
 class ProductCard(Base):
@@ -300,6 +358,7 @@ class ProductLedgerEntry(Base):
     entry_type = Column(String, nullable=False, default="card_sale")  # card_sale / flat_gain / adjustment
     card_id = Column(String, ForeignKey("cards.id", ondelete="SET NULL"), nullable=True)
     original_collection_item_id = Column(Integer, nullable=True)
+    trade_item_id = Column(Integer, ForeignKey("trade_items.id", ondelete="SET NULL"), nullable=True)
     quantity = Column(Integer, default=1, nullable=False)
     amount = Column(Float, nullable=False)  # Flat total for this ledger event
     event_date = Column(Date, nullable=False)
@@ -361,6 +420,10 @@ class TradeItem(Base):
     original_collection_item_id = Column(Integer, nullable=True)
     created_collection_item_id = Column(Integer, nullable=True)
     product_card_id = Column(Integer, nullable=True)
+    # Inventory provenance added for editable trades. Legacy rows keep
+    # snapshot_version=0 so unsafe reversals can be rejected explicitly.
+    purchase_price = Column(Float, nullable=True)
+    snapshot_version = Column(Integer, default=1, nullable=False)
     quantity = Column(Integer, default=1, nullable=False)
     value_per_card = Column(Float, default=0, nullable=False)
     value_total = Column(Float, default=0, nullable=False)
@@ -381,6 +444,8 @@ class TradeItem(Base):
         CheckConstraint("quantity >= 1", name="ck_trade_items_quantity_positive"),
         CheckConstraint("value_per_card >= 0", name="ck_trade_items_value_per_card_non_negative"),
         CheckConstraint("value_total >= 0", name="ck_trade_items_value_total_non_negative"),
+        CheckConstraint("purchase_price IS NULL OR purchase_price >= 0", name="ck_trade_items_purchase_price_non_negative"),
+        CheckConstraint("snapshot_version >= 0", name="ck_trade_items_snapshot_version_non_negative"),
     )
 
 
@@ -406,6 +471,21 @@ class PortfolioSnapshot(Base):
     total_value = Column(Float, default=0)
     total_cards = Column(Integer, default=0)
     total_cost = Column(Float, default=0)
+    calculation_version = Column(Integer, default=PORTFOLIO_CALCULATION_VERSION, nullable=False)
+    cards_value = Column(Float, nullable=True)
+    products_value = Column(Float, nullable=True)
+    cards_cost = Column(Float, nullable=True)
+    products_cost = Column(Float, nullable=True)
+    performance_cost_basis = Column(Float, nullable=True)
+    realized_value = Column(Float, nullable=True)
+    unrealized_pnl = Column(Float, nullable=True)
+    realized_pnl = Column(Float, nullable=True)
+    total_pnl = Column(Float, nullable=True)
+    product_value_fallback_count = Column(Integer, nullable=True)
+
+    __table_args__ = (
+        Index("ix_portfolio_snapshots_user_date", "user_id", "date"),
+    )
 
 
 class Setting(Base):
@@ -447,3 +527,109 @@ class ImageCache(Base):
     data = Column(LargeBinary, nullable=False)
     content_type = Column(String, default="image/webp")
     cached_at = Column(DateTime, default=func.now())
+
+
+class ScanJob(Base):
+    """A persistent background-recognition job owned by one user."""
+
+    __tablename__ = "scan_jobs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    status = Column(String, default="pending", nullable=False, index=True)
+    created_at = Column(DateTime, default=func.now(), nullable=False)
+    updated_at = Column(DateTime, default=func.now(), nullable=False)
+    started_at = Column(DateTime)
+    finished_at = Column(DateTime)
+    expires_at = Column(DateTime, nullable=False, index=True)
+    error_message = Column(Text)
+
+    items = relationship(
+        "ScanJobItem",
+        back_populates="job",
+        cascade="all, delete-orphan",
+        order_by="ScanJobItem.position",
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'running', 'done', 'failed')",
+            name="ck_scan_jobs_status",
+        ),
+        Index("ix_scan_jobs_user_status_created", "user_id", "status", "created_at"),
+    )
+
+
+class ScanJobItem(Base):
+    """One sanitized photo and its eventual recognition result."""
+
+    __tablename__ = "scan_job_items"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    job_id = Column(Integer, ForeignKey("scan_jobs.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    position = Column(Integer, nullable=False)
+    image_path = Column(String, nullable=True)
+    content_type = Column(String, default="image/jpeg", nullable=False)
+    byte_size = Column(Integer, nullable=False)
+    batch_mode = Column(Boolean, default=False, nullable=False)
+    status = Column(String, default="pending", nullable=False, index=True)
+    resolved = Column(Boolean, default=False, nullable=False, index=True)
+    attempts = Column(Integer, default=0, nullable=False)
+    transient_failures = Column(Integer, default=0, nullable=False)
+    next_attempt_at = Column(DateTime, nullable=True, index=True)
+    retry_reason = Column(String, nullable=True)
+    lease_token = Column(String, nullable=True, index=True)
+    lease_expires_at = Column(DateTime, nullable=True, index=True)
+    recognized = Column(JSON)
+    matches = Column(JSON)
+    error = Column(Text)
+    created_at = Column(DateTime, default=func.now(), nullable=False)
+    updated_at = Column(DateTime, default=func.now(), nullable=False)
+
+    job = relationship("ScanJob", back_populates="items")
+
+    __table_args__ = (
+        UniqueConstraint("job_id", "position", name="uq_scan_job_item_position"),
+        CheckConstraint(
+            "status IN ('pending', 'processing', 'retrying', 'done', 'failed')",
+            name="ck_scan_job_items_status",
+        ),
+        CheckConstraint("attempts >= 0", name="ck_scan_job_items_attempts_non_negative"),
+        CheckConstraint(
+            "transient_failures >= 0",
+            name="ck_scan_job_items_transient_failures_non_negative",
+        ),
+        Index(
+            "ix_scan_job_items_dispatch",
+            "status",
+            "next_attempt_at",
+            "lease_expires_at",
+            "user_id",
+        ),
+    )
+
+
+class ScanQueueUserState(Base):
+    """Persistent round-robin cursor used to share queue work fairly."""
+
+    __tablename__ = "scan_queue_user_state"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    last_dispatched_at = Column(DateTime, nullable=True, index=True)
+
+
+class GeminiQuotaState(Base):
+    """Cross-worker pacing state keyed by a non-reversible API-key fingerprint."""
+
+    __tablename__ = "gemini_quota_state"
+
+    key_fingerprint = Column(String, primary_key=True)
+    tokens = Column(Float, nullable=True)
+    last_refill_at = Column(DateTime, nullable=True)
+    next_request_at = Column(DateTime, nullable=True, index=True)
+    blocked_until = Column(DateTime, nullable=True)
+    blocked_reason = Column(String, nullable=True)
+    consecutive_daily_failures = Column(Integer, default=0, nullable=False)
+    interactive_pending_until = Column(DateTime, nullable=True)
+    updated_at = Column(DateTime, default=func.now(), nullable=False)

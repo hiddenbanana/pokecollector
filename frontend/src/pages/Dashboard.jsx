@@ -1,4 +1,5 @@
 
+import { useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
@@ -6,28 +7,31 @@ import {
   ResponsiveContainer, Area, AreaChart
 } from 'recharts'
 import { TrendingUp, TrendingDown } from 'lucide-react'
-import { getDashboard } from '../api/client'
+import { getDashboard, getInvestmentTracker } from '../api/client'
 import { useSettings } from '../contexts/SettingsContext'
 import { useAuth } from '../contexts/AuthContext'
-import { format, parseISO } from 'date-fns'
 import TrainerCard from '../components/TrainerCard'
 import PokeBallLoader from '../components/PokeBallLoader'
-import CardImage from '../components/CardImage'
-import { resolveCardImageUrl } from '../utils/imageUrl'
 import { collectionItemTargetUrl } from '../utils/navigation'
 import AnalyticsSectionNav from '../components/AnalyticsSectionNav'
+import { CardLegend, withCollectionItemState } from '../components/card-system'
+import { CollectionCardDisplay } from '../components/CollectionCardImage'
+import { mapPortfolioChartData, portfolioApiPeriod, PORTFOLIO_PERIODS } from '../utils/portfolioChart'
 
 const CustomTooltip = ({ active, payload, label }) => {
-  const { formatPrice } = useSettings()
+  const { formatPrice, t } = useSettings()
   if (active && payload && payload.length) {
     return (
       <div className="bg-bg-surface border border-border rounded-lg p-3 text-sm shadow-xl">
-        <p className="text-text-muted mb-1">{label}</p>
+        <p className="text-text-muted mb-1">{payload[0]?.payload?.tooltipLabel || label}</p>
         {payload.map((entry, i) => (
           <p key={i} style={{ color: entry.color }} className="font-medium">
             {entry.name}: {formatPrice(entry.value)}
           </p>
         ))}
+        {payload[0]?.payload?.legacy && (
+          <p className="mt-1 text-[10px] text-text-muted">{t('home.legacySnapshot')}</p>
+        )}
       </div>
     )
   }
@@ -39,12 +43,24 @@ export default function Dashboard() {
   const { user } = useAuth()
   const navigate = useNavigate()
   const priceField = pricePrimaryField
+  const [chartPeriod, setChartPeriod] = useState('1M')
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['dashboard', priceField],
     queryFn: () => getDashboard({ price_field: priceField }).then(r => r.data),
     refetchInterval: 60000,
   })
+
+  const { data: investmentData = [] } = useQuery({
+    queryKey: ['investment-tracker', chartPeriod, priceField],
+    queryFn: () => getInvestmentTracker({ period: portfolioApiPeriod(chartPeriod), price_field: priceField }).then(r => r.data),
+    refetchInterval: 120000,
+  })
+
+  const chartData = useMemo(
+    () => mapPortfolioChartData(investmentData, chartPeriod, t('home.legacySnapshot')),
+    [investmentData, chartPeriod, t],
+  )
 
   if (isLoading) {
     return (
@@ -90,15 +106,9 @@ export default function Dashboard() {
     )
   }
 
-  const valueHistory = data?.value_history || []
-  const chartData = valueHistory.map(item => ({
-    date: format(parseISO(item.date), 'MMM d'),
-    value: item.value,
-    cost: item.cost,
-  }))
-
   const pnl = data?.pnl || 0
-  const pnlPct = data?.total_cost > 0 ? (pnl / data.total_cost * 100) : 0
+  const performanceCostBasis = Number(data?.performance_cost_basis ?? data?.total_cost ?? 0)
+  const pnlPct = performanceCostBasis > 0 ? (pnl / performanceCostBasis * 100) : 0
   const totalValue = data?.total_value || 0
   const totalCards = data?.total_cards || 0
   const uniqueCards = data?.unique_cards || 0
@@ -128,6 +138,14 @@ export default function Dashboard() {
         />
       )}
 
+      {(data?.recent_additions?.length > 0 || data?.top_cards?.length > 0) && (
+        <CardLegend
+          legendProps={{
+            showWishlist: false,
+          }}
+        />
+      )}
+
       {/* ─── 2. RECENTLY ADDED CAROUSEL ────────────────────────────── */}
       {data?.recent_additions?.length > 0 && (
         <section>
@@ -145,9 +163,14 @@ export default function Dashboard() {
           <div className="flex gap-2.5 overflow-x-auto pb-2 no-scrollbar -mx-4 px-4">
             {data.recent_additions.slice(0, 12).map(card => (
               <div key={card.id} className="flex-shrink-0 w-20 group cursor-pointer" onClick={() => openCollectionItem(card)}>
-                <div className="aspect-[2.5/3.5] rounded-lg overflow-hidden shadow-lg ring-1 ring-white/5 group-hover:ring-brand-red/50 group-hover:scale-[1.03] transition-all duration-150 transform-gpu origin-center">
-                  <CardImage src={resolveCardImageUrl(card)} alt={card.name} className="w-full h-full object-cover" />
-                </div>
+                <CollectionCardDisplay
+                  variant="artwork"
+                  item={{ id: card.collection_item_id, has_scan_photo: card.has_scan_photo }}
+                  card={card}
+                  alt={card.name}
+                  variantEffectSource={card.variant}
+                  stateIndicatorProps={{ card: withCollectionItemState(card, card), alwaysShowQuantity: true }}
+                />
                 {card.price_market > 0 && (
                   <p className="text-[10px] font-bold text-gold mt-1 truncate">
                     {formatPrice(card.price_market)}
@@ -164,11 +187,11 @@ export default function Dashboard() {
         <div className="grid grid-cols-3 gap-2">
           {[
             { label: t('dashboard.totalCards'), value: totalCards.toLocaleString() },
-            { label: t('dashboard.collectionValue'), value: formatPrice(Number(totalValue)), gold: true },
+            { label: t('home.portfolioValue'), value: formatPrice(Number(totalValue)), gold: true },
             { label: t('dashboard.sets'), value: `${ownedSets}/${totalSets}` },
           ].map(stat => (
             <div key={stat.label} className="bg-bg-card border border-border rounded-xl p-3 text-center">
-              <p className={`text-xl font-black leading-none ${stat.gold ? 'text-gold' : 'text-white'}`}>
+              <p className={`whitespace-nowrap text-base font-black leading-none tracking-tight sm:text-xl ${stat.gold ? 'text-gold' : 'text-white'}`}>
                 {stat.value}
               </p>
               <p className="text-[10px] text-text-muted uppercase tracking-wider mt-1">{stat.label}</p>
@@ -190,10 +213,15 @@ export default function Dashboard() {
             {data.top_cards.slice(0, 10).map((card, i) => (
               <div key={card.collection_item_id || card.id} className="flex-shrink-0 w-24 group cursor-pointer" onClick={() => openCollectionItem(card)}>
                 <div className="relative">
-                  <div className="aspect-[2.5/3.5] rounded-lg overflow-hidden shadow-lg ring-1 ring-white/5 group-hover:scale-[1.03] transition-all duration-150 group-hover:ring-gold/40 transform-gpu origin-center">
-                    <CardImage src={resolveCardImageUrl(card)} alt={card.name} className="w-full h-full object-cover" />
-                  </div>
-                  <span className="absolute top-1 left-1 bg-black/80 text-gold text-[9px] font-black rounded px-1 leading-4">
+                  <CollectionCardDisplay
+                    variant="artwork"
+                    item={{ id: card.collection_item_id, has_scan_photo: card.has_scan_photo }}
+                    card={card}
+                    alt={card.name}
+                    variantEffectSource={card.variant}
+                    stateIndicatorProps={{ card: withCollectionItemState(card, card), alwaysShowQuantity: true }}
+                  />
+                  <span className="absolute bottom-1 left-1 z-20 bg-black/80 text-gold text-[9px] font-black rounded px-1 leading-4">
                     #{i + 1}
                   </span>
                 </div>
@@ -218,7 +246,7 @@ export default function Dashboard() {
               <p className="text-lg font-black text-white">{formatPrice(data.total_cost || 0)}</p>
             </div>
             <div>
-              <p className="text-[10px] text-text-muted uppercase tracking-wider mb-1">{t('dashboard.collectionValue')}</p>
+              <p className="text-[10px] text-text-muted uppercase tracking-wider mb-1">{t('home.portfolioValue')}</p>
               <p className="text-lg font-black text-gold">{formatPrice(Number(totalValue))}</p>
             </div>
             <div>
@@ -238,10 +266,28 @@ export default function Dashboard() {
       {/* ─── 6. PORTFOLIO CHART ─────────────────────────────────────── */}
       <section>
         <div className="bg-bg-card border border-border rounded-2xl p-4">
-          <h2 className="text-sm font-bold text-text-primary uppercase tracking-wider mb-4">
-            {t('dashboard.portfolioHistory')}
-          </h2>
-          {chartData.length > 0 ? (
+          <div className="mb-4 flex items-center justify-between gap-3">
+            <h2 className="text-sm font-bold text-text-primary uppercase tracking-wider">
+              {t('dashboard.portfolioHistory')}
+            </h2>
+            <div className="flex gap-1">
+              {PORTFOLIO_PERIODS.map(period => (
+                <button
+                  key={period.key}
+                  type="button"
+                  onClick={() => setChartPeriod(period.key)}
+                  className={`rounded-lg border px-2 py-1 text-[10px] font-bold transition-colors ${
+                    chartPeriod === period.key
+                      ? 'border-gold/30 bg-gold/15 text-gold'
+                      : 'border-transparent bg-bg-elevated text-text-muted hover:text-text-primary'
+                  }`}
+                >
+                  {period.label}
+                </button>
+              ))}
+            </div>
+          </div>
+          {chartData.length > 1 ? (
             <ResponsiveContainer width="100%" height={220}>
               <AreaChart data={chartData}>
                 <defs>
@@ -255,7 +301,7 @@ export default function Dashboard() {
                   </linearGradient>
                 </defs>
                 <CartesianGrid strokeDasharray="3 3" stroke="#2a2a3d" />
-                <XAxis dataKey="date" tick={{ fill: '#606078', fontSize: 11 }} />
+                <XAxis dataKey="date" tick={{ fill: '#606078', fontSize: 11 }} interval="preserveStartEnd" />
                 <YAxis tick={{ fill: '#606078', fontSize: 11 }} tickFormatter={(v) => formatPrice(v)} />
                 <Tooltip content={<CustomTooltip />} />
                 <Area

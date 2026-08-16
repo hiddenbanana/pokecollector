@@ -18,9 +18,9 @@ Be kind. Be clear. Assume good intent. Keep feedback constructive.
 - 👤 **Creator:** [Gilles Romer](https://romerg.de/)
 - ✉️ **Contact:** [info@romerg.de](mailto:info@romerg.de)
 
-![Version](https://img.shields.io/badge/version-v1.27.4-e3000b?style=flat-square) ![Dark Theme](https://img.shields.io/badge/theme-dark-1a1a2e?style=flat-square) ![TCGdex](https://img.shields.io/badge/card%20data-TCGdex-e3000b?style=flat-square) ![Docker](https://img.shields.io/badge/deploy-Docker-2496ed?style=flat-square) ![FastAPI](https://img.shields.io/badge/backend-FastAPI-009688?style=flat-square) ![React](https://img.shields.io/badge/frontend-React%2018-61dafb?style=flat-square) [![Ko-fi](https://img.shields.io/badge/support-Ko--fi-ff5e5b?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/gillesromer)
+![Version](https://img.shields.io/badge/version-v1.38.6-e3000b?style=flat-square) ![Dark Theme](https://img.shields.io/badge/theme-dark-1a1a2e?style=flat-square) ![TCGdex](https://img.shields.io/badge/card%20data-TCGdex-e3000b?style=flat-square) ![Docker](https://img.shields.io/badge/deploy-Docker-2496ed?style=flat-square) ![FastAPI](https://img.shields.io/badge/backend-FastAPI-009688?style=flat-square) ![React](https://img.shields.io/badge/frontend-React%2018-61dafb?style=flat-square) [![Support animal rescue](https://img.shields.io/badge/support-animal%20rescue-e3000b?style=flat-square)](https://pokecollector.romerg.de/#support)
 
-**Current version:** `v1.27.4` · Releases are tracked on the [GitHub Releases page](https://github.com/Git-Romer/pokecollector/releases).
+**Current version:** `v1.38.6` · Releases are tracked on the [GitHub Releases page](https://github.com/Git-Romer/pokecollector/releases).
 
 ![WebApp Preview](preview-homescreen.png)
 
@@ -53,22 +53,28 @@ Be kind. Be clear. Assume good intent. Keep feedback constructive.
 - Variants are now limited to `Normal`, `Holo`, `Reverse Holo`, and `First Edition`
 - Card rarity is read-only from TCGdex and displayed separately from variant
 - Track localized TCGdex card rows separately by language code, including all supported TCGdex languages
-- Manually create custom cards not present in TCGdex
+- Manually create owner-scoped custom cards not present in TCGdex
+- Share manual cards as copy-only templates so other trainers receive independent cards and portfolio values
 
 ### 🔍 Search & Scanning
 - Search the locally cached card database by name, set, type, rarity, HP, artist, and more
 - Short-code search like `PFL 001`
 - Multi-select search results and bulk-add matching cards to the collection
-- Smart scanner with Gemini-powered recognition
-- Scanner retries transient Gemini capacity errors and shows clearer rate-limit / temporary-unavailable messages
-- Two-step scanner matching: number ranking first, visual verification second when useful
+- Unified persistent scanner with Gemini-powered individual and composite batch recognition
+- Persistent, restart-safe scan queue with a review inbox, 14-day expiry, and automatic retries that do not consume recognition attempts for rate limits
+- Shared per-key Gemini quota handling distinguishes daily quotas from short-term limits, honors provider retry delays, and blocks concurrent requests using the same key
+- Deterministic matching ranks local number, printed total, set code, regulation mark, artist, and HP before optional visual verification
+- Conservative local pHash matching can resolve exceptionally clear candidates without a second Gemini request and safely abstains on ambiguous photos
+- Native camera and gallery capture with an optional positioning guide; queued photos are sanitized and deleted after confirmation or dismissal
 - Scanner strips suffixes like `ex` / `GX` / `VSTAR` for broader matching
+- Optional consent-controlled scanner diagnostics for installations that enable `SCAN_TRACE_DIR`; disabled per user by default with a separate delete action
 - Card modal auto-preselects a likely variant from TCGdex variant flags
 
 ### 🗂️ Sets, Binders & Wishlist
 - Set overview with completion progress and per-set checklist
 - National Pokédex #001–1025 with generation filters, species completion, locally cached sprites/artwork, and click-through card printings
 - Virtual binders for collection and checklist views
+- Exact-copy quantities in collection binders, with cross-binder allocation limits and total/unique counts
 - Wishlist with Telegram price alerts
 
 ### 📈 Prices, Portfolio & Analytics
@@ -90,7 +96,7 @@ Be kind. Be clear. Assume good intent. Keep feedback constructive.
 - View other trainers' collections from the Leaderboard
 - Optional public trainer profiles with trainer-name URLs, a public directory, individually shared collection binders, and opt-in market values
 - Admin-controlled public sharing switch, disabled by default on new and upgraded installations
-- Community section in Settings with GitHub contributors and Ko-fi supporters
+- Community section in Settings with GitHub contributors and PokéCollector supporters
 
 ### 🎨 UX & Localization
 - Compact portal navigation with 6 primary home items and grouped tab navigation
@@ -205,6 +211,9 @@ See [National Pokédex documentation](docs/POKEDEX.md) for the data model, route
 - In multi-user mode, use the admin account created from `ADMIN_USERNAME` / `ADMIN_PASSWORD`
 - If `ADMIN_PASSWORD` is omitted, a random password may be logged during bootstrap
 
+> [!WARNING]
+> Single-user mode has no authentication: every client that can reach the app is treated as the administrator. Use it only on a trusted local network. Do not expose a single-user installation to the internet; enable multi-user mode and protect public deployments with HTTPS and an appropriately configured reverse proxy.
+
 ---
 
 ## 🔐 Reverse Proxy Authentication
@@ -235,6 +244,23 @@ From the **Users** tab, admins can:
 
 The **Users** tab is only visible to admin users and only while multi-user mode is enabled. In single-user mode, PokéCollector skips login and uses the bootstrap admin account automatically.
 
+### Enabling multi-user mode without locking yourself out
+
+Turning on multi-user mode enforces the login screen immediately and signs you out, and you then sign back in as the bootstrap admin. In single-user mode you never had to enter that password, so if you did not set `ADMIN_PASSWORD` it is the random one from the first-run log and you may not know it. Set a known password **before** enabling multi-user mode. From the host:
+
+```bash
+# Docker
+docker compose exec backend python -m scripts.set_admin_password
+# Native install (run in the backend virtualenv, from the backend working directory)
+python -m scripts.set_admin_password
+```
+
+The script prompts for the new password (add `--username <name>` for a non-default admin, or `--make-admin` if the only admin was demoted).
+
+### Recovering from a lockout
+
+If you are already locked out of multi-user mode, set `USER_MODE=single` in the environment and restart. That pins single-user mode and disables the login screen regardless of the stored setting, so you regain local admin access; reset the password with the script above, then remove the variable and restart to return to multi-user mode. While `USER_MODE` is set, the Multi-User Mode toggle in Settings is disabled and shows that the environment controls it. Because `USER_MODE=single` disables the login screen, treat it as a local/LAN recovery tool and do not leave it set on an internet-facing install. (`USER_MODE=multi` pins multi-user mode instead, which is safe to leave set.)
+
 ---
 
 ## 🔧 Environment Variables
@@ -249,7 +275,7 @@ The **Users** tab is only visible to admin users and only while multi-user mode 
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `JWT_SECRET_KEY` | Secret used to sign JWT tokens; without it, sessions are not stable across restarts | Random per restart |
+| `JWT_SECRET_KEY` | Secret that signs login tokens. Anyone who knows it can forge a session for any account, including admin, so treat it as sensitive. Leave it unset to have a strong key generated and persisted automatically (under `data/auth/`); set it only if you want to control the value or share it across replicas. An empty value is ignored rather than used. | Generated and persisted |
 
 ### Optional
 
@@ -259,10 +285,13 @@ The **Users** tab is only visible to admin users and only while multi-user mode 
 | `ADMIN_PASSWORD` | Password for the bootstrap admin account | Random, optionally logged |
 | `GEMINI_API_KEY` | Initial Gemini key for the admin user; other users configure their own key in Settings | *(empty)* |
 | `GEMINI_MODEL` | Gemini model used by the card scanner. Change this if Google retires the default model for new API keys. | `gemini-flash-latest` |
+| `SCAN_TRACE_DIR` | Enables consent-controlled scanner diagnostics when set to a writable container path. With the standard compose volume, use `/app/data/scan-traces`. Each user must still opt in separately in Settings. | *(empty / disabled)* |
+| `SCAN_TRACE_STORAGE_DIR` | Stable cleanup path for previously stored scanner diagnostics. Standard Docker Compose sets this to `/app/data/scan-traces`; custom deployments should keep it pointed at the storage location even when `SCAN_TRACE_DIR` is unset. | `/app/data/scan-traces` with Docker Compose |
 | `TELEGRAM_BOT_TOKEN` | Initial Telegram bot token for the admin user | *(empty)* |
 | `TELEGRAM_CHAT_ID` | Initial Telegram chat ID for the admin user | *(empty)* |
 | `TCGDEX_SYNC_LANGUAGES` | Initial admin default for TCGdex set/card sync languages on first launch only. After bootstrap, the DB setting in Settings is authoritative. Comma-separated TCGdex language codes, or `all` to enable every supported TCGdex language. Empty or invalid values safely fall back to `en,de`. Extra languages increase sync time, API calls, and database size. | `en,de` |
 | `ADMIN_BOOTSTRAP_LOG` | Whether bootstrap credentials may be logged on first start | `true` |
+| `USER_MODE` | Pin the mode from the environment, overriding the stored setting and disabling the in-app toggle. `single` forces single-user (no login screen) and is the recovery hatch after a multi-user lockout; `multi` forces multi-user. Because `single` disables authentication, use it only on a local/LAN install and unset it once recovered. Unset means the in-app setting controls the mode. | *(unset)* |
 | `PUBLIC_MODE` | Enable SEO meta tags, Open Graph, and allow search engine indexing. Default blocks all crawlers. Requires rebuild. | `false` |
 | `CORS_ORIGINS` | Comma-separated list of allowed origins for CORS. If empty, allows all origins. Set to your domain for production (e.g. `https://pokecollector.romerg.de`). | *(all)* |
 | `POKEDEX_METADATA_BACKFILL_ON_STARTUP` | Run the one-time Pokédex metadata backfill automatically after startup when existing card rows are missing `dex_ids` or Cardmarket product metadata | `true` |
@@ -273,6 +302,23 @@ The **Users** tab is only visible to admin users and only while multi-user mode 
 | `PRE_UPGRADE_BACKUP_KEEP` | Number of automatic pre-upgrade backups to retain in `/app/backups`; minimum `1` | `10` |
 
 Supported `TCGDEX_SYNC_LANGUAGES` codes: `en`, `fr`, `es`, `es-mx`, `it`, `pt`, `pt-br`, `pt-pt`, `de`, `nl`, `pl`, `ru`, `ja`, `ko`, `zh-tw`, `id`, `th`, `zh-cn`. The env value `all` expands to the full supported language list during first bootstrap.
+
+### Optional scanner diagnostics
+
+Scanner diagnostics require both server and user consent:
+
+1. The administrator sets `SCAN_TRACE_DIR=/app/data/scan-traces` and restarts the backend.
+2. A user enables **Settings → AI / Card Scanner → Share scanner diagnostics**. The toggle is off by default for every user.
+
+Only that user's subsequent scan attempts are stored. Each trace contains the sanitized card photo, generic Gemini prompt and raw text response, parsed fields and token usage, TCGdex searches, ranked candidates, pHash/visual decisions, and errors. API keys and authentication credentials are never recorded.
+
+Turning the toggle off stops future collection but deliberately retains existing diagnostics. There is no automatic expiry: files remain until the user presses the adjacent **Delete data** button or the account is deleted. Both actions remove only that user's stored trace JSON and photos. The stable `SCAN_TRACE_STORAGE_DIR` cleanup path keeps deletion available even while new collection is disabled. Files are created with private `0700` directory and `0600` file permissions and are not part of SQL backups.
+
+To analyse consented traces inside the backend container:
+
+```bash
+docker compose exec backend python scripts/analyse_scan_traces.py /app/data/scan-traces --field-nulls --failures
+```
 
 English is used as the preferred fallback source for missing synced data, images, and prices when the same TCGdex card or set ID exists in English. Regional-only cards that do not exist in English are kept in their native language data instead of being guessed by name.
 
@@ -353,6 +399,7 @@ PokéCollector is self-hosted, but it can call these external sources depending 
 | Telegram Bot API | `api.telegram.org` | Telegram notifications and alerts | Only when Telegram settings are configured and an alert/notification is sent |
 | Frankfurter | `api.frankfurter.dev` | Currency exchange rates | Currency conversion and Telegram price formatting when non-EUR values are needed |
 | GitHub | `api.github.com`, `raw.githubusercontent.com`, `avatars.githubusercontent.com`, `github.com` | Community contributor/supporter data, GitHub avatars, project links, and release/source links | Settings community section and linked project metadata |
+| Betterplace | `www.betterplace.org`, `api.betterplace.org` | Direct animal-rescue donation campaign and public opt-in supporter names | Browser opens the campaign; a scheduled GitHub Action reads the dedicated campaign's public donation feed |
 | Cardmarket | `www.cardmarket.com` | Product/search links for cards | Browser opens outbound links only; PokéCollector does not call a Cardmarket API |
 
 Build and dependency installation also contact package/distribution registries such as npm and the PostgreSQL apt repository when Docker images are built.
@@ -363,9 +410,11 @@ Build and dependency installation also contact package/distribution registries s
 
 | Doc | Description |
 |-----|-------------|
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Contributor workflow and shared card-interface guidance |
 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | System structure, data flow, contexts, settings model |
 | [`docs/BACKEND.md`](docs/BACKEND.md) | API routes, models, settings scoping, backup behavior |
 | [`docs/FRONTEND.md`](docs/FRONTEND.md) | Routes, pages, components, contexts, theming, i18n |
+| [`docs/CARD_SYSTEM.md`](docs/CARD_SYSTEM.md) | Public card components, variants, gallery, and extension workflow |
 | [`docs/REVERSE_PROXY_AUTH.md`](docs/REVERSE_PROXY_AUTH.md) | Forward-auth exceptions for public profiles and binders |
 
 ---
@@ -482,17 +531,23 @@ https://makerworld.com/de/models/2816777-high-dividers-with-set-logo-nfc-tag#pro
 
 ## ❤️ Support
 
-If you want to support the project, use Ko-fi:
+If you want to support PokéCollector, you can donate directly to animal rescue through the official campaign:
 
-https://ko-fi.com/gillesromer
+https://pokecollector.romerg.de/#support
 
-All donations go to an animal rescue organization. Supporters listed through Ko-fi can appear in the in-app Community section.
+Betterplace processes the donation and forwards it to the selected animal rescue project. PokéCollector never receives the funds.
+
+To appear in the public supporter list, donate non-anonymously and begin the public Betterplace message with `POKECOLLECTOR: Your desired name`. Only the requested public name is copied to this repository. If the automatic import misses a donation, the website's support section includes a no-login manual review form. Published names can be corrected or removed by contacting [info@romerg.de](mailto:info@romerg.de).
+
+Repository maintenance remains reviewable: the scheduled sync validates Betterplace's public feed and opens or updates a dedicated pull request containing only the `SUPPORTERS.csv` change. It never pushes supporter data directly to protected `main`.
+
+Manually reviewed supporters can still be added directly to `SUPPORTERS.csv`; leave `source` blank (or use another non-Betterplace source). The sync manages only rows whose source is `betterplace:57435`, preserves every manual row, and lets a manual row take precedence when the same public name also appears on Betterplace.
 
 <!-- rescue-donation-total:start -->
-**Animal rescue donations sent so far:** €0.00
+**Historic animal-rescue donations forwarded before Betterplace:** €0.00
 <!-- rescue-donation-total:end -->
 
-Actual transfers to rescue organizations are tracked separately from supporter tips in `RESCUE_DONATIONS.csv`, because donations are sent in batches. After updating that CSV, run `node scripts/update-rescue-donation-total.mjs` to refresh this README total.
+Historic transfers made before the direct Betterplace campaign remain tracked in `RESCUE_DONATIONS.csv`. After updating that CSV, run `node scripts/update-rescue-donation-total.mjs` to refresh this README total.
 
 ---
 

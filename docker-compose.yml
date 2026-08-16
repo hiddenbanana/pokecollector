@@ -43,6 +43,7 @@ services:
       TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
       ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      USER_MODE: ${USER_MODE:-}
       JWT_SECRET_KEY: ${JWT_SECRET_KEY:-}
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-flash-latest}
@@ -52,12 +53,18 @@ services:
       PRE_UPGRADE_BACKUP_REQUIRED: ${PRE_UPGRADE_BACKUP_REQUIRED:-true}
       PRE_UPGRADE_BACKUP_KEEP: ${PRE_UPGRADE_BACKUP_KEEP:-10}
       POKEDEX_IMAGE_CACHE_DIR: /app/data/pokedex-images
+      SCAN_UPLOAD_DIR: /app/data/scan-uploads
+      SCAN_TRACE_DIR: ${SCAN_TRACE_DIR:-}
+      SCAN_TRACE_STORAGE_DIR: /app/data/scan-traces
     depends_on:
       postgres:
         condition: service_healthy
     volumes:
       - ./backups:/app/backups
+      - ./data/auth:/app/data/auth
       - ./data/pokedex-images:/app/data/pokedex-images
+      - ./data/scan-uploads:/app/data/scan-uploads
+      - ./data/scan-traces:/app/data/scan-traces
     ports:
       - "8000:8000"
 

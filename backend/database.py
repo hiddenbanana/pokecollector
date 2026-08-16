@@ -34,6 +34,7 @@ DEFAULT_SETTINGS = {
     "language": "en",
     "price_display": '["trend", "avg", "avg1", "avg7", "avg30", "low"]',
     "price_primary": "trend",
+    "portfolio_display_mode": "portfolio_value",
     "multi_user_mode": "false",
     "tcgdex_sync_languages": "en,de",
     "tcgdex_digital_sets_enabled": "true",
@@ -244,12 +245,20 @@ def _run_migrations(conn):
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS playable_fingerprint VARCHAR",
         "CREATE INDEX IF NOT EXISTS idx_cards_playable_fingerprint ON cards(playable_fingerprint)",
         "UPDATE binder_cards SET required_quantity = 1 WHERE required_quantity IS NULL",
-        """UPDATE binder_cards
-           SET required_quantity = 1
-           FROM binders
-           WHERE binder_cards.binder_id = binders.id
-             AND binder_cards.collection_item_id IS NOT NULL
-             AND (binders.binder_type = 'collection' OR binders.binder_type IS NULL)""",
+        "UPDATE binder_cards SET required_quantity = 1 WHERE required_quantity < 1",
+        "UPDATE binder_cards SET required_quantity = 99 WHERE required_quantity > 99",
+        "ALTER TABLE binder_cards ALTER COLUMN required_quantity SET DEFAULT 1",
+        "ALTER TABLE binder_cards ALTER COLUMN required_quantity SET NOT NULL",
+        """DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'ck_binder_card_quantity_range'
+            ) THEN
+                ALTER TABLE binder_cards ADD CONSTRAINT ck_binder_card_quantity_range
+                    CHECK (required_quantity >= 1 AND required_quantity <= 99);
+            END IF;
+        END$$""",
         "ALTER TABLE binder_cards DROP CONSTRAINT IF EXISTS uq_binder_card",
         """DO $$
         BEGIN
@@ -364,6 +373,59 @@ def _run_migrations(conn):
         "ALTER TABLE trade_items DROP CONSTRAINT IF EXISTS trade_items_card_id_fkey",
         "ALTER TABLE trade_items ALTER COLUMN card_id DROP NOT NULL",
         "ALTER TABLE trade_items ADD CONSTRAINT trade_items_card_id_fkey FOREIGN KEY (card_id) REFERENCES cards(id) ON DELETE SET NULL",
+        # v52: Exact inventory and product-ledger provenance for atomic trade edits.
+        "ALTER TABLE trade_items ADD COLUMN IF NOT EXISTS purchase_price FLOAT",
+        "ALTER TABLE trade_items ADD COLUMN IF NOT EXISTS snapshot_version INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE trade_items DROP CONSTRAINT IF EXISTS ck_trade_items_purchase_price_non_negative",
+        "ALTER TABLE trade_items ADD CONSTRAINT ck_trade_items_purchase_price_non_negative CHECK (purchase_price IS NULL OR purchase_price >= 0)",
+        "ALTER TABLE trade_items DROP CONSTRAINT IF EXISTS ck_trade_items_snapshot_version_non_negative",
+        "ALTER TABLE trade_items ADD CONSTRAINT ck_trade_items_snapshot_version_non_negative CHECK (snapshot_version >= 0)",
+        "ALTER TABLE product_ledger_entries ADD COLUMN IF NOT EXISTS trade_item_id INTEGER",
+        "ALTER TABLE product_ledger_entries DROP CONSTRAINT IF EXISTS product_ledger_entries_trade_item_id_fkey",
+        "ALTER TABLE product_ledger_entries ADD CONSTRAINT product_ledger_entries_trade_item_id_fkey FOREIGN KEY (trade_item_id) REFERENCES trade_items(id) ON DELETE SET NULL",
+        "CREATE INDEX IF NOT EXISTS idx_product_ledger_trade_item ON product_ledger_entries(trade_item_id)",
+        # v53: Versioned combined card and sealed-product portfolio snapshots.
+        # Existing rows remain calculation_version=1 and retain their historical values.
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS calculation_version INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS cards_value FLOAT",
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS products_value FLOAT",
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS cards_cost FLOAT",
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS products_cost FLOAT",
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS performance_cost_basis FLOAT",
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS realized_value FLOAT",
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS unrealized_pnl FLOAT",
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS realized_pnl FLOAT",
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS total_pnl FLOAT",
+        "ALTER TABLE portfolio_snapshots ADD COLUMN IF NOT EXISTS product_value_fallback_count INTEGER",
+        "CREATE INDEX IF NOT EXISTS ix_product_purchases_user_id ON product_purchases(user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_portfolio_snapshots_user_date ON portfolio_snapshots(user_id, date)",
+        # v54: Explicit product lifecycle. Legacy products without enough
+        # provenance are held for review instead of being assumed sealed.
+        "ALTER TABLE product_purchases ADD COLUMN IF NOT EXISTS lifecycle_status VARCHAR",
+        """UPDATE product_purchases
+           SET lifecycle_status = CASE
+               WHEN EXISTS (
+                   SELECT 1 FROM product_cards
+                   WHERE product_cards.product_id = product_purchases.id
+               ) OR EXISTS (
+                   SELECT 1 FROM product_ledger_entries
+                   WHERE product_ledger_entries.product_id = product_purchases.id
+               ) THEN 'opened'
+               WHEN sold_price IS NOT NULL THEN 'sold'
+               ELSE 'review'
+           END
+           WHERE lifecycle_status IS NULL""",
+        "ALTER TABLE product_purchases ALTER COLUMN lifecycle_status SET DEFAULT 'sealed'",
+        "ALTER TABLE product_purchases ALTER COLUMN lifecycle_status SET NOT NULL",
+        "ALTER TABLE product_purchases DROP CONSTRAINT IF EXISTS ck_product_purchases_lifecycle_status",
+        "ALTER TABLE product_purchases ADD CONSTRAINT ck_product_purchases_lifecycle_status CHECK (lifecycle_status IN ('sealed', 'opened', 'sold', 'review'))",
+        # v55: Batch-created products remain independent while retaining their
+        # shared creation group for convenient presentation.
+        "ALTER TABLE product_purchases ADD COLUMN IF NOT EXISTS batch_id VARCHAR",
+        "CREATE INDEX IF NOT EXISTS ix_product_purchases_user_batch ON product_purchases(user_id, batch_id)",
+        # v56: Optional manual imagery and Cardmarket references for sealed products.
+        "ALTER TABLE product_purchases ADD COLUMN IF NOT EXISTS image_url VARCHAR",
+        "ALTER TABLE product_purchases ADD COLUMN IF NOT EXISTS cardmarket_url VARCHAR",
         """UPDATE sets
            SET is_digital = TRUE
            WHERE COALESCE(is_digital, FALSE) = FALSE
@@ -391,6 +453,106 @@ def _run_migrations(conn):
         "ALTER TABLE users ALTER COLUMN is_profile_public SET NOT NULL",
         "ALTER TABLE users ALTER COLUMN public_show_values SET NOT NULL",
         "ALTER TABLE binders ALTER COLUMN is_public SET NOT NULL",
+        # v57: Track metadata enrichment attempts independently from general card updates.
+        "ALTER TABLE cards ADD COLUMN IF NOT EXISTS last_metadata_enrichment_attempt_at TIMESTAMP",
+        "CREATE INDEX IF NOT EXISTS ix_cards_last_metadata_enrichment_attempt_at ON cards(last_metadata_enrichment_attempt_at)",
+        # v58: Persistent, filesystem-backed scanner queue with fair dispatch,
+        # expiring processing leases, and cross-worker Gemini pacing.
+        """CREATE TABLE IF NOT EXISTS scan_jobs (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            status VARCHAR NOT NULL DEFAULT 'pending',
+            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            started_at TIMESTAMP,
+            finished_at TIMESTAMP,
+            expires_at TIMESTAMP NOT NULL,
+            error_message TEXT,
+            CONSTRAINT ck_scan_jobs_status
+                CHECK (status IN ('pending', 'running', 'done', 'failed'))
+        )""",
+        """CREATE TABLE IF NOT EXISTS scan_job_items (
+            id SERIAL PRIMARY KEY,
+            job_id INTEGER NOT NULL REFERENCES scan_jobs(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            position INTEGER NOT NULL,
+            image_path VARCHAR,
+            content_type VARCHAR NOT NULL DEFAULT 'image/jpeg',
+            byte_size INTEGER NOT NULL,
+            batch_mode BOOLEAN NOT NULL DEFAULT FALSE,
+            status VARCHAR NOT NULL DEFAULT 'pending',
+            resolved BOOLEAN NOT NULL DEFAULT FALSE,
+            attempts INTEGER NOT NULL DEFAULT 0,
+            transient_failures INTEGER NOT NULL DEFAULT 0,
+            next_attempt_at TIMESTAMP,
+            retry_reason VARCHAR,
+            lease_token VARCHAR,
+            lease_expires_at TIMESTAMP,
+            recognized JSON,
+            matches JSON,
+            error TEXT,
+            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            CONSTRAINT uq_scan_job_item_position UNIQUE (job_id, position),
+            CONSTRAINT ck_scan_job_items_status
+                CHECK (status IN ('pending', 'processing', 'retrying', 'done', 'failed')),
+            CONSTRAINT ck_scan_job_items_attempts_non_negative CHECK (attempts >= 0),
+            CONSTRAINT ck_scan_job_items_transient_failures_non_negative
+                CHECK (transient_failures >= 0)
+        )""",
+        """CREATE TABLE IF NOT EXISTS scan_queue_user_state (
+            user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+            last_dispatched_at TIMESTAMP
+        )""",
+        """CREATE TABLE IF NOT EXISTS gemini_quota_state (
+            key_fingerprint VARCHAR PRIMARY KEY,
+            tokens DOUBLE PRECISION,
+            last_refill_at TIMESTAMP,
+            next_request_at TIMESTAMP,
+            blocked_until TIMESTAMP,
+            blocked_reason VARCHAR,
+            consecutive_daily_failures INTEGER NOT NULL DEFAULT 0,
+            interactive_pending_until TIMESTAMP,
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW()
+        )""",
+        "ALTER TABLE gemini_quota_state ADD COLUMN IF NOT EXISTS tokens DOUBLE PRECISION",
+        "ALTER TABLE gemini_quota_state ADD COLUMN IF NOT EXISTS last_refill_at TIMESTAMP",
+        "ALTER TABLE gemini_quota_state ADD COLUMN IF NOT EXISTS blocked_reason VARCHAR",
+        "ALTER TABLE gemini_quota_state ADD COLUMN IF NOT EXISTS consecutive_daily_failures INTEGER NOT NULL DEFAULT 0",
+        "ALTER TABLE scan_job_items ADD COLUMN IF NOT EXISTS batch_mode BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE scan_job_items ADD COLUMN IF NOT EXISTS retry_reason VARCHAR",
+        "CREATE INDEX IF NOT EXISTS ix_scan_jobs_user_id ON scan_jobs(user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_scan_jobs_status ON scan_jobs(status)",
+        "CREATE INDEX IF NOT EXISTS ix_scan_jobs_expires_at ON scan_jobs(expires_at)",
+        "CREATE INDEX IF NOT EXISTS ix_scan_jobs_user_status_created ON scan_jobs(user_id, status, created_at)",
+        "CREATE INDEX IF NOT EXISTS ix_scan_job_items_job_id ON scan_job_items(job_id)",
+        "CREATE INDEX IF NOT EXISTS ix_scan_job_items_user_id ON scan_job_items(user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_scan_job_items_status ON scan_job_items(status)",
+        "CREATE INDEX IF NOT EXISTS ix_scan_job_items_resolved ON scan_job_items(resolved)",
+        "CREATE INDEX IF NOT EXISTS ix_scan_job_items_next_attempt_at ON scan_job_items(next_attempt_at)",
+        "CREATE INDEX IF NOT EXISTS ix_scan_job_items_lease_token ON scan_job_items(lease_token)",
+        "CREATE INDEX IF NOT EXISTS ix_scan_job_items_lease_expires_at ON scan_job_items(lease_expires_at)",
+        """CREATE INDEX IF NOT EXISTS ix_scan_job_items_dispatch
+           ON scan_job_items(status, next_attempt_at, lease_expires_at, user_id)""",
+        "CREATE INDEX IF NOT EXISTS ix_scan_queue_user_state_last_dispatched_at ON scan_queue_user_state(last_dispatched_at)",
+        "CREATE INDEX IF NOT EXISTS ix_gemini_quota_state_next_request_at ON gemini_quota_state(next_request_at)",
+        # v59: User-owned manual cards and copy-only shared templates.
+        "ALTER TABLE cards ADD COLUMN IF NOT EXISTS custom_owner_id INTEGER",
+        "ALTER TABLE cards ADD COLUMN IF NOT EXISTS is_shared_template BOOLEAN NOT NULL DEFAULT FALSE",
+        "ALTER TABLE cards ADD COLUMN IF NOT EXISTS custom_source_card_id VARCHAR",
+        "CREATE INDEX IF NOT EXISTS ix_cards_custom_owner_id ON cards(custom_owner_id)",
+        "CREATE INDEX IF NOT EXISTS ix_cards_custom_source_card_id ON cards(custom_source_card_id)",
+        """DO $$
+        BEGIN
+            IF NOT EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conname = 'cards_custom_owner_id_fkey'
+            ) THEN
+                ALTER TABLE cards
+                    ADD CONSTRAINT cards_custom_owner_id_fkey
+                    FOREIGN KEY (custom_owner_id) REFERENCES users(id) ON DELETE CASCADE;
+            END IF;
+        END$$""",
     ]
     for stmt in migrations:
         try:
@@ -448,6 +610,220 @@ def migrate_collection_variants():
     except Exception as e:
         db.rollback()
         logger.warning("migrate_collection_variants: migration aborted: %s", e)
+    finally:
+        db.close()
+
+
+def migrate_legacy_collection_binder_entries():
+    """Link legacy card-level collection binder rows to an owned exact item."""
+    from models import Binder, BinderCard, CollectionItem
+    from services.binder_allocations import collection_binder_allocation_counts, stored_binder_quantity
+
+    db = SessionLocal()
+    try:
+        entries = db.query(BinderCard, Binder.user_id).join(
+            Binder, Binder.id == BinderCard.binder_id
+        ).filter(
+            (Binder.binder_type == "collection") | Binder.binder_type.is_(None),
+            BinderCard.collection_item_id.is_(None),
+        ).order_by(BinderCard.id.asc()).all()
+        if not entries:
+            return
+
+        migrated = 0
+        for entry, user_id in entries:
+            requested = min(stored_binder_quantity(entry.required_quantity), 99)
+            candidates = db.query(CollectionItem).filter(
+                CollectionItem.user_id == user_id,
+                CollectionItem.card_id == entry.card_id,
+                CollectionItem.quantity > 0,
+            ).order_by(CollectionItem.id.asc()).all()
+            usage = collection_binder_allocation_counts(db, user_id, [item.id for item in candidates])
+            target = next(
+                (
+                    item for item in candidates
+                    if int(item.quantity or 0) - int(usage.get(item.id, 0) or 0) >= requested
+                ),
+                None,
+            )
+            if not target:
+                continue
+            entry.collection_item_id = target.id
+            entry.required_quantity = requested
+            migrated += 1
+
+        db.commit()
+        if migrated:
+            logger.info("migrate_legacy_collection_binder_entries: migrated %s row(s)", migrated)
+    except Exception as e:
+        db.rollback()
+        logger.warning("migrate_legacy_collection_binder_entries: migration aborted: %s", e)
+    finally:
+        db.close()
+
+
+def migrate_custom_card_ownership():
+    """Give legacy manual cards an owner and isolate every user's references.
+
+    The first-created admin keeps the original as a shared template. Every
+    other user who references that card receives one independent private clone,
+    and all of that user's live and historical references move to the clone.
+    """
+    from uuid import uuid4
+
+    from models import (
+        Binder,
+        BinderCard,
+        Card,
+        CollectionItem,
+        CustomCardMatch,
+        PriceHistory,
+        ProductCard,
+        ProductLedgerEntry,
+        TradeItem,
+        User,
+        WishlistItem,
+    )
+
+    db = SessionLocal()
+    try:
+        first_admin = db.query(User).filter(
+            User.role == "admin"
+        ).order_by(User.created_at.asc().nulls_last(), User.id.asc()).first()
+        legacy_cards = db.query(Card).filter(
+            Card.is_custom == True,
+            Card.custom_owner_id.is_(None),
+        ).order_by(Card.id.asc()).with_for_update(of=Card).all()
+        if not legacy_cards:
+            return
+        if not first_admin:
+            logger.warning(
+                "migrate_custom_card_ownership: deferred because no admin account exists"
+            )
+            return
+
+        migrated_cards = 0
+        created_clones = 0
+        for source in legacy_cards:
+            source.custom_owner_id = first_admin.id
+            source.is_shared_template = True
+            db.flush()
+
+            referenced_user_ids = set()
+            for model in (
+                CollectionItem,
+                WishlistItem,
+                ProductCard,
+                ProductLedgerEntry,
+                TradeItem,
+            ):
+                referenced_user_ids.update(
+                    user_id
+                    for (user_id,) in db.query(model.user_id).filter(
+                        model.card_id == source.id,
+                        model.user_id.isnot(None),
+                        model.user_id != first_admin.id,
+                    ).distinct().all()
+                )
+            referenced_user_ids.update(
+                user_id
+                for (user_id,) in db.query(Binder.user_id).join(
+                    BinderCard, BinderCard.binder_id == Binder.id
+                ).filter(
+                    BinderCard.card_id == source.id,
+                    Binder.user_id.isnot(None),
+                    Binder.user_id != first_admin.id,
+                ).distinct().all()
+            )
+
+            source_values = {
+                column.name: getattr(source, column.name)
+                for column in Card.__table__.columns
+                if column.name not in {
+                    "id", "custom_owner_id", "is_shared_template",
+                    "custom_source_card_id", "updated_at"
+                }
+            }
+            for user_id in sorted(referenced_user_ids):
+                clone = db.query(Card).filter(
+                    Card.is_custom == True,
+                    Card.custom_owner_id == user_id,
+                    Card.custom_source_card_id == source.id,
+                ).order_by(Card.id.asc()).first()
+                if not clone:
+                    clone_id = f"custom-{uuid4().hex}"
+                    clone = Card(
+                        **source_values,
+                        id=clone_id,
+                        custom_owner_id=user_id,
+                        is_shared_template=False,
+                        custom_source_card_id=source.id,
+                    )
+                    db.add(clone)
+                    db.flush()
+                    created_clones += 1
+
+                    for history in db.query(PriceHistory).filter(
+                        PriceHistory.card_id == source.id
+                    ).all():
+                        db.add(PriceHistory(
+                            card_id=clone_id,
+                            date=history.date,
+                            price_low=history.price_low,
+                            price_mid=history.price_mid,
+                            price_high=history.price_high,
+                            price_market=history.price_market,
+                            price_trend=history.price_trend,
+                        ))
+                    for match in db.query(CustomCardMatch).filter(
+                        CustomCardMatch.custom_card_id == source.id
+                    ).all():
+                        db.add(CustomCardMatch(
+                            custom_card_id=clone_id,
+                            api_card_id=match.api_card_id,
+                            matched_at=match.matched_at,
+                            status=match.status,
+                        ))
+                else:
+                    clone_id = clone.id
+
+                for model in (
+                    CollectionItem,
+                    WishlistItem,
+                    ProductCard,
+                    ProductLedgerEntry,
+                    TradeItem,
+                ):
+                    db.query(model).filter(
+                        model.card_id == source.id,
+                        model.user_id == user_id,
+                    ).update({"card_id": clone_id}, synchronize_session=False)
+
+                binder_card_ids = [
+                    binder_card_id
+                    for (binder_card_id,) in db.query(BinderCard.id).join(
+                        Binder, Binder.id == BinderCard.binder_id
+                    ).filter(
+                        BinderCard.card_id == source.id,
+                        Binder.user_id == user_id,
+                    ).all()
+                ]
+                if binder_card_ids:
+                    db.query(BinderCard).filter(
+                        BinderCard.id.in_(binder_card_ids)
+                    ).update({"card_id": clone_id}, synchronize_session=False)
+
+            migrated_cards += 1
+
+        db.commit()
+        logger.info(
+            "migrate_custom_card_ownership: migrated %s card(s) and created %s clone(s)",
+            migrated_cards,
+            created_clones,
+        )
+    except Exception as e:
+        db.rollback()
+        logger.warning("migrate_custom_card_ownership: migration aborted: %s", e)
     finally:
         db.close()
 
@@ -562,6 +938,18 @@ def init_db():
     except Exception:
         pass  # Non-blocking
 
+    # Link old card-level collection binder rows to exact owned rows.
+    try:
+        migrate_legacy_collection_binder_entries()
+    except Exception:
+        pass  # Non-blocking
+
+    # Isolate every user's references to legacy global manual cards.
+    try:
+        migrate_custom_card_ownership()
+    except Exception:
+        pass  # Non-blocking
+
     # Initialize default settings (INSERT IF NOT EXISTS)
     db = SessionLocal()
     try:
@@ -601,7 +989,7 @@ def init_db():
                 "language", "currency", "price_primary", "price_display",
                 "telegram_bot_token", "telegram_chat_id", "telegram_enabled",
                 "price_alerts_enabled", "price_alert_threshold",
-                "gemini_api_key", "trainer_name",
+                "gemini_api_key", "trainer_name", "portfolio_display_mode",
             }
             for key in per_user_keys:
                 existing_user_setting = db.query(UserSetting).filter(

@@ -7,7 +7,7 @@ from fastapi.responses import Response
 from api.auth import get_current_user
 from sqlalchemy.orm import Session
 from database import get_db
-from models import Setting, UserSetting, User
+from models import CollectionCardPhoto, Setting, UserSetting, User
 from services.debug_logging import configure_debug_logging, get_debug_log_path
 from services.digital_sets import DIGITAL_SETS_SETTING_KEY, refresh_digital_catalogue_flags
 from services.exchange_rates import (
@@ -23,17 +23,49 @@ from services.tcgdex_languages import (
     supported_tcgdex_language_payload,
     validate_tcgdex_sync_languages,
 )
+from services.scan_trace import (
+    SCAN_DIAGNOSTICS_SETTING_KEY,
+    delete_user_traces,
+    trace_available,
+    trace_deletion_available,
+)
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
+PHOTO_PREFERENCE_SETTING_KEY = "prefer_own_card_photos"
 
 PER_USER_KEYS = {
     "language", "currency", "price_primary", "price_display",
     "set_overview_filters", "hidden_set_ids",
     "telegram_bot_token", "telegram_chat_id", "telegram_enabled",
     "price_alerts_enabled", "price_alert_threshold",
-    "gemini_api_key", "trainer_name",
+    "gemini_api_key", "trainer_name", "portfolio_display_mode",
+    SCAN_DIAGNOSTICS_SETTING_KEY, PHOTO_PREFERENCE_SETTING_KEY,
 }
+
+# Settings that must not be written through the generic settings endpoints,
+# because changing them has constraints the dedicated endpoint owns. Writing
+# multi_user_mode directly would bypass the USER_MODE environment lock and the
+# confirmation shown by the settings page.
+DEDICATED_ENDPOINT_KEYS = {
+    "multi_user_mode": {
+        "label": "Multi-user mode",
+        "endpoint": "/api/auth/mode",
+    },
+}
+
+
+def _refuse_dedicated_setting(key: str) -> None:
+    dedicated = DEDICATED_ENDPOINT_KEYS.get(key)
+    if dedicated:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"{dedicated['label']} can only be changed through "
+                f"{dedicated['endpoint']}"
+            ),
+        )
+
 
 ADMIN_ONLY_KEYS = {
     "full_sync_interval_days", "price_sync_interval_minutes", "multi_user_mode",
@@ -60,6 +92,7 @@ DEFAULT_SETTINGS = {
     "language": "en",
     "currency": "EUR",
     "price_primary": "trend",
+    "portfolio_display_mode": "portfolio_value",
     "price_display": '["trend", "avg", "avg1", "avg7", "avg30", "low"]',
     "set_overview_filters": "{}",
     "hidden_set_ids": "[]",
@@ -70,6 +103,8 @@ DEFAULT_SETTINGS = {
     "debug_mode": "false",
     "global_gemini_api_key": "",
     PUBLIC_PROFILES_SETTING_KEY: "false",
+    SCAN_DIAGNOSTICS_SETTING_KEY: "false",
+    PHOTO_PREFERENCE_SETTING_KEY: "false",
 }
 
 
@@ -86,9 +121,15 @@ def _coerce_setting_value(key: str, value) -> str:
     if key in {
         "debug_mode", "cross_language_price_fallback",
         "cross_language_image_fallback", DIGITAL_SETS_SETTING_KEY,
-        PUBLIC_PROFILES_SETTING_KEY,
+        PUBLIC_PROFILES_SETTING_KEY, SCAN_DIAGNOSTICS_SETTING_KEY,
+        PHOTO_PREFERENCE_SETTING_KEY,
     }:
         return "true" if str(value).lower() in {"true", "1", "yes", "on"} else "false"
+    if key == "portfolio_display_mode":
+        normalized = str(value).strip().lower()
+        if normalized not in {"portfolio_value", "capital_invested"}:
+            raise HTTPException(status_code=422, detail="portfolio_display_mode is invalid")
+        return normalized
     return str(value)
 
 
@@ -144,6 +185,10 @@ def _get_user_settings(db: Session, user_id: int) -> dict:
 
     for key, value in DEFAULT_SETTINGS.items():
         result.setdefault(key, value)
+    result["scan_diagnostics_available"] = "true" if trace_available() else "false"
+    result["scan_diagnostics_deletion_available"] = (
+        "true" if trace_deletion_available() else "false"
+    )
 
     # Secrets stored under SENSITIVE_ADMIN_KEYS (e.g. the global Gemini API
     # key) must never reach a non-admin caller, whether the value came from
@@ -184,6 +229,7 @@ def get_tcgdex_filter_languages(db: Session = Depends(get_db), current_user: Use
 def update_settings(data: dict, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
     pending_side_effects = []
     for key, value in data.items():
+        _refuse_dedicated_setting(key)
         coerced_value = _coerce_setting_value(key, value)
         if key in ADMIN_ONLY_KEYS:
             if current_user.role != "admin":
@@ -225,6 +271,33 @@ def download_debug_log(current_user: User = Depends(get_current_user)):
             "Expires": "0",
         },
     )
+
+
+@router.delete("/scan-diagnostics")
+def delete_scan_diagnostics(
+    current_user: User = Depends(get_current_user),
+):
+    try:
+        deleted = delete_user_traces(current_user.id)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="Stored scanner diagnostics could not be deleted.",
+        ) from exc
+    return {"deleted": deleted}
+
+
+@router.delete("/card-photos")
+def delete_card_photos(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Permanently delete only this user's private collection-card photos."""
+    deleted = db.query(CollectionCardPhoto).filter(
+        CollectionCardPhoto.user_id == current_user.id,
+    ).delete(synchronize_session=False)
+    db.commit()
+    return {"deleted": int(deleted or 0)}
 
 
 @router.get("/telegram_status")
@@ -277,6 +350,7 @@ def get_setting(key: str, db: Session = Depends(get_db), current_user: User = De
 
 @router.post("/{key}")
 def set_setting(key: str, body: dict, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+    _refuse_dedicated_setting(key)
     value = _coerce_setting_value(key, body.get("value", ""))
     if key in ADMIN_ONLY_KEYS:
         if current_user.role != "admin":

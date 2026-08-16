@@ -14,7 +14,12 @@ export function groupCardsByPrint(cards) {
         set_name: c.set_name,
         number: c.number,
         rarity: c.rarity,
+        is_custom: Boolean(c.is_custom),
         lang: c.lang,
+        data_source_lang: c.data_source_lang,
+        price_source_lang: c.price_source_lang,
+        image_source_lang: c.image_source_lang,
+        has_custom_image_fallback: c.has_custom_image_fallback,
         prints: [],
       }
       byId.set(c.id, tile)

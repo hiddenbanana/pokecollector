@@ -2,11 +2,17 @@ from fastapi import APIRouter, Depends, Query
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 from api.auth import get_current_user
+from api.collection import _annotate_scan_photos
 from database import get_db
 from services.card_values import effective_market_price, normalize_price_field
-from services.card_visibility import visible_card_filter, visible_set_filter
+from services.card_visibility import visible_any_card_filter, visible_set_filter
 from services.analytics import sort_top_movers
-from models import CollectionItem, Card, PriceHistory, PortfolioSnapshot, Set, ProductPurchase, ProductLedgerEntry, Trade, TradeItem, User
+from services.portfolio_valuation import (
+    calculate_portfolio_valuation,
+    portfolio_snapshot_fields,
+    portfolio_snapshot_payload,
+)
+from models import CollectionItem, Card, PriceHistory, PortfolioSnapshot, Set, ProductLedgerEntry, Trade, TradeItem, User
 from typing import Optional
 import datetime
 
@@ -41,10 +47,14 @@ def get_duplicates(
     ).filter(
         CollectionItem.user_id == current_user.id,
         CollectionItem.quantity > 1,
-        visible_card_filter(db, current_user.id, "all"),
+        visible_any_card_filter(db, current_user.id, "all"),
     ).all()
 
     price_field = normalize_price_field(price_field)
+    # Each row is exactly one owned CollectionItem (not an aggregate), so the
+    # owner's own photo can win over the catalogue scan here the same as on
+    # the collection page — needs the same has_scan_photo + nested card shape.
+    _annotate_scan_photos(db, current_user, items)
 
     result = []
     for item in items:
@@ -60,6 +70,14 @@ def get_duplicates(
                 "price_market": round(price, 2),
                 "total_value": round(price * item.quantity, 2),
                 "rarity": item.card.rarity,
+                "has_scan_photo": item.has_scan_photo,
+                "card": {
+                    "id": item.card.id,
+                    "name": item.card.name,
+                    "images_small": item.card.images_small,
+                    "images_large": item.card.images_large,
+                },
+                "is_custom": bool(item.card.is_custom),
             })
 
     result.sort(key=lambda x: x["total_value"], reverse=True)
@@ -83,20 +101,25 @@ def get_top_movers(
     price_field = normalize_price_field(price_field)
     history_field = price_field if price_field in {"price_market", "price_trend", "price_low"} else "price_market"
 
-    # Get collection card IDs
-    col_card_ids = [
-        item.card_id
-        for item in db.query(CollectionItem.card_id).join(Card, Card.id == CollectionItem.card_id).filter(
-            CollectionItem.user_id == current_user.id,
-            visible_card_filter(db, current_user.id, "all"),
-        ).all()
-    ]
-    if not col_card_ids:
+    collection_items = db.query(CollectionItem).join(Card, Card.id == CollectionItem.card_id).options(
+        joinedload(CollectionItem.card)
+    ).filter(
+        CollectionItem.user_id == current_user.id,
+        visible_any_card_filter(db, current_user.id, "all"),
+    ).all()
+    if not collection_items:
         return []
 
+    _annotate_scan_photos(db, current_user, collection_items)
+    # Price movement is per printing, not per condition/variant row. Keep one
+    # owner-scoped collection reference so the frontend can fetch its photo.
+    collection_item_by_card = {}
+    for item in collection_items:
+        collection_item_by_card.setdefault(item.card_id, item)
+
     results = []
-    for card_id in col_card_ids:
-        card = db.query(Card).filter(Card.id == card_id).first()
+    for card_id, collection_item in collection_item_by_card.items():
+        card = collection_item.card
         if not card:
             continue
 
@@ -119,10 +142,13 @@ def get_top_movers(
         change_pct = ((current_price - old_price) / old_price * 100) if old_price > 0 else 0
 
         results.append({
+            "collection_item_id": collection_item.id,
             "card_id": card_id,
             "name": card.name,
             "images_small": card.images_small,
             "rarity": card.rarity,
+            "is_custom": bool(card.is_custom),
+            "has_scan_photo": bool(collection_item.has_scan_photo),
             "current_price": round(current_price, 2),
             "old_price": round(old_price, 2),
             "change_abs": round(change_abs, 2),
@@ -143,7 +169,7 @@ def get_rarity_stats(
         joinedload(CollectionItem.card)
     ).filter(
         CollectionItem.user_id == current_user.id,
-        visible_card_filter(db, current_user.id, "all"),
+        visible_any_card_filter(db, current_user.id, "all"),
     ).all()
 
     price_field = normalize_price_field(price_field)
@@ -243,45 +269,15 @@ def get_trades_summary(
     return summary
 
 
-def _calc_products_cost(db: Session, user_id: int):
-    """Calculate cost of unsold products only (sold products no longer tied up)."""
-    all_products = db.query(ProductPurchase).filter(
-        ProductPurchase.user_id == user_id
-    ).all()
-    return sum(
-        p.purchase_price for p in all_products
-        if p.purchase_price is not None and p.sold_price is None
-    )
-
-
 def _take_portfolio_snapshot(db: Session, user_id: int, price_field: str = "price_trend"):
     """Insert a new portfolio snapshot (called on every price sync)."""
     now = datetime.datetime.utcnow()
-
-    collection_items = db.query(CollectionItem).join(Card, Card.id == CollectionItem.card_id).filter(
-        CollectionItem.user_id == user_id,
-        visible_card_filter(db, user_id, "all"),
-    ).all()
-    total_value = sum(
-        _get_item_price(item, price_field) * item.quantity
-        for item in collection_items
-        if item.card
-    )
-    total_cards = sum(item.quantity for item in collection_items)
-    # total_cost = card purchase prices + UNSOLD product purchases
-    cards_cost = sum(
-        (item.purchase_price or 0) * item.quantity
-        for item in collection_items
-    )
-    products_cost = _calc_products_cost(db, user_id)
-    total_cost = cards_cost + products_cost
+    valuation = calculate_portfolio_valuation(db, user_id, price_field)
 
     snapshot = PortfolioSnapshot(
         date=now,
         user_id=user_id,
-        total_value=total_value,
-        total_cards=total_cards,
-        total_cost=total_cost,
+        **portfolio_snapshot_fields(valuation),
     )
     db.add(snapshot)
     db.commit()
@@ -376,16 +372,7 @@ def get_investment_tracker(
 
     snapshots = _downsample(snapshots, period)
 
-    return [
-        {
-            "date": s.date.isoformat(),
-            "value": round(s.total_value, 2),
-            "cost": round(s.total_cost, 2),
-            "pnl": round(s.total_value - s.total_cost, 2),
-            "cards": s.total_cards,
-        }
-        for s in snapshots
-    ]
+    return [portfolio_snapshot_payload(snapshot) for snapshot in snapshots]
 
 
 @router.get("/new-sets")

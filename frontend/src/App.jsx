@@ -2,12 +2,14 @@ import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router-dom
 import { Suspense, lazy, useState } from 'react'
 import { useMutation } from '@tanstack/react-query'
 import PokeBallLoader from './components/PokeBallLoader'
+import AuthStartupScreen from './components/AuthStartupScreen'
 import { SettingsProvider } from './contexts/SettingsContext'
 import { AuthProvider, useAuth } from './contexts/AuthContext'
 import { forceChangePassword } from './api/client'
 import Layout from './components/Layout'
 import { useSettings } from './contexts/SettingsContext'
 import PublicHomeButton from './components/PublicHomeButton'
+import { ConfirmDialogProvider } from './contexts/ConfirmDialogContext'
 
 const HomeScreen = lazy(() => import('./pages/HomeScreen'))
 const Dashboard = lazy(() => import('./pages/Dashboard'))
@@ -25,6 +27,7 @@ const Products = lazy(() => import('./pages/Products'))
 const Trades = lazy(() => import('./pages/Trades'))
 const Settings = lazy(() => import('./pages/Settings'))
 const CardMigration = lazy(() => import('./pages/CardMigration'))
+const ScanQueue = lazy(() => import('./pages/ScanQueue'))
 const Login = lazy(() => import('./pages/Login'))
 const Leaderboard = lazy(() => import('./pages/Leaderboard'))
 const Compare = lazy(() => import('./pages/Compare'))
@@ -33,6 +36,9 @@ const UserCollection = lazy(() => import('./pages/UserCollection'))
 const PublicProfile = lazy(() => import('./pages/PublicProfile'))
 const PublicBinderView = lazy(() => import('./pages/PublicBinderView'))
 const PublicDirectory = lazy(() => import('./pages/PublicDirectory'))
+const CardSystemGallery = import.meta.env.DEV
+  ? lazy(() => import('./components/card-system/CardSystemGallery'))
+  : null
 
 function RouteLoader() {
   return (
@@ -123,14 +129,10 @@ function PublicRoutes() {
 }
 
 function ProtectedRoutes() {
-  const { user, loading, multiUser } = useAuth()
+  const { user, loading, connectionError, multiUser, retryConnection } = useAuth()
 
   if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-bg-primary">
-        <PokeBallLoader size={48} />
-      </div>
-    )
+    return <AuthStartupScreen connectionError={connectionError} onRetry={retryConnection} />
   }
 
   if (!user && multiUser) {
@@ -173,6 +175,8 @@ function ProtectedRoutes() {
         <Route path="achievements/:userId" element={lazyRoute(<Achievements />)} />
         <Route path="settings" element={lazyRoute(<Settings />)} />
         <Route path="migration" element={lazyRoute(<CardMigration />)} />
+        <Route path="scans" element={lazyRoute(<ScanQueue />)} />
+        <Route path="scans/:jobId" element={lazyRoute(<ScanQueue />)} />
       </Route>
     </Routes>
   )
@@ -182,17 +186,20 @@ export default function App() {
   return (
     <AuthProvider>
       <SettingsProvider>
-        <BrowserRouter>
-          <Routes>
-            <Route path="/login" element={lazyRoute(<Login />)} />
-            <Route path="/u" element={<PublicRoutes />}>
-              <Route index element={lazyRoute(<PublicDirectory />)} />
-              <Route path=":handle" element={lazyRoute(<PublicProfile />)} />
-              <Route path=":handle/binder/:binderId" element={lazyRoute(<PublicBinderView />)} />
-            </Route>
-            <Route path="/*" element={<ProtectedRoutes />} />
-          </Routes>
-        </BrowserRouter>
+        <ConfirmDialogProvider>
+          <BrowserRouter>
+            <Routes>
+              {import.meta.env.DEV && <Route path="/__card-system" element={lazyRoute(<CardSystemGallery />)} />}
+              <Route path="/login" element={lazyRoute(<Login />)} />
+              <Route path="/u" element={<PublicRoutes />}>
+                <Route index element={lazyRoute(<PublicDirectory />)} />
+                <Route path=":handle" element={lazyRoute(<PublicProfile />)} />
+                <Route path=":handle/binder/:binderId" element={lazyRoute(<PublicBinderView />)} />
+              </Route>
+              <Route path="/*" element={<ProtectedRoutes />} />
+            </Routes>
+          </BrowserRouter>
+        </ConfirmDialogProvider>
       </SettingsProvider>
     </AuthProvider>
   )

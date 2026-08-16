@@ -1,25 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
-import { createPortal } from 'react-dom'
+import { useRef, useState } from 'react'
+import { createPortal, flushSync } from 'react-dom'
 import { useParams } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, Plus, Trash2, X, Heart, BookMarked, HelpCircle } from 'lucide-react'
-import { getSetChecklist, addToCollection, addToWishlist, updateCollectionItem, removeFromCollection, getBinders, addOwnedSetToBinder, addOwnedSetToAutoBinder } from '../api/client'
+import { ArrowLeft, Plus, X, BookMarked, HelpCircle } from 'lucide-react'
+import { getSetChecklist, getBinders, addOwnedSetToBinder, addOwnedSetToAutoBinder } from '../api/client'
 import { useSettings } from '../contexts/SettingsContext'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
 import { resolveCardImageUrl, resolveSetImageUrl } from '../utils/imageUrl'
-import { CARD_VARIANTS, getAvailableVariants, getDefaultVariantOrNull } from '../utils/cardVariants'
-import FallbackBadges from '../components/FallbackBadges'
-import CardStateIndicators, { CardStateLegend } from '../components/CardStateIndicators'
 import { HOLO_FIELD_MAP } from '../utils/prices'
-import TcgdexLanguageSelect from '../components/TcgdexLanguageSelect'
-import { invalidateCardState, invalidateTcgdexFilterLanguages } from '../utils/queryInvalidation'
-import MoneyInput from '../components/MoneyInput'
-import { parseMoneyInputValue } from '../utils/moneyInput'
-import { getCardVariantEffectClass } from '../utils/cardVariantEffect'
 import { useDetailBackNavigation, useScrollToTopOnPush } from '../hooks/useListScrollRestoration'
-
-const CONDITIONS = ['Mint', 'NM', 'LP', 'MP', 'HP']
+import { CardDisplay, CardLegend } from '../components/card-system'
+import { CardModal } from '../components/CardItem'
 
 const SET_SORT_OPTIONS = [
   'number',
@@ -85,213 +77,25 @@ function sortSetCards(cards, sortBy, pricePrimaryField) {
   return sorted
 }
 
-function OwnedVersionRow({ item, onQuantityChange, onRemove, isUpdating, isRemoving, t }) {
-  const [quantity, setQuantity] = useState(item.quantity || 1)
-  const [savedQuantity, setSavedQuantity] = useState(item.quantity || 1)
-
-  const commitQuantity = () => {
-    const nextQuantity = Math.max(1, parseInt(quantity, 10) || 1)
-    setQuantity(nextQuantity)
-    if (nextQuantity !== savedQuantity) {
-      setSavedQuantity(nextQuantity)
-      onQuantityChange(item, nextQuantity)
-    }
-  }
-
-  return (
-    <div className="flex items-center gap-2 rounded-xl bg-bg-card border border-border p-2">
-      <div className="flex-1 min-w-0">
-        <p className="text-sm text-text-primary font-medium truncate">
-          {[item.variant || 'Normal', item.condition].filter(Boolean).join(' · ')}
-        </p>
-      </div>
-      <input
-        type="number"
-        min="1"
-        value={quantity}
-        onChange={(e) => setQuantity(e.target.value)}
-        onBlur={commitQuantity}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter') e.currentTarget.blur()
-        }}
-        disabled={isUpdating || isRemoving}
-        className="input text-center px-2 py-1.5"
-        style={{ width: '4.25rem', colorScheme: 'dark' }}
-        aria-label={t('card.quantity')}
-        title={t('card.quantity')}
-      />
-      <button
-        onClick={() => onRemove(item)}
-        disabled={isRemoving}
-        className="btn-ghost text-brand-red border-brand-red/30 hover:bg-brand-red/10 px-2 py-1.5"
-        title={t('collection.remove')}
-      >
-        <Trash2 size={14} />
-      </button>
-    </div>
-  )
-}
-
-function SetCardActionModal({ card, setLang, onClose, onAdd, onAddWishlist, onQuantityChange, onRemove, isAdding, isAddingWishlist, isUpdatingQuantity, isRemoving, t }) {
-  const { exchangeRate, exchangeRateReady } = useSettings()
-  const [addQuantity, setAddQuantity] = useState(1)
-  const [addCondition, setAddCondition] = useState('NM')
-  const [addVariant, setAddVariant] = useState('Normal')
-  const [addLang, setAddLang] = useState(setLang)
-  const [addPrice, setAddPrice] = useState('')
-
-  useEffect(() => {
-    if (!card) return
-    setAddQuantity(1)
-    setAddCondition('NM')
-    setAddVariant(getDefaultVariantOrNull(card))
-    setAddLang(setLang)
-    setAddPrice('')
-  }, [card, setLang])
-
-  if (!card) return null
-  const availableVariants = getAvailableVariants(card)
-  const variants = availableVariants.length > 0 ? availableVariants : CARD_VARIANTS
-  const ownedItems = card.owned_items || []
-
-  const submitAddVersion = (event) => {
-    event.preventDefault()
-    if (!exchangeRateReady) return
-    onAdd({
-      card,
-      quantity: Math.max(1, parseInt(addQuantity, 10) || 1),
-      condition: addCondition,
-      variant: addVariant,
-      lang: addLang,
-      purchase_price: parseMoneyInputValue(addPrice, exchangeRate),
-    })
-  }
-
-  return createPortal(
-    <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm md:flex md:items-center md:justify-center md:bg-black/80" onClick={onClose}>
-      <div
-        className={[
-          'fixed bottom-0 left-0 right-0 rounded-t-2xl max-h-[90dvh] overflow-y-auto',
-          'bg-bg-surface border-t border-border more-sheet-enter',
-          'md:static md:w-full md:max-w-md md:rounded-2xl md:border md:max-h-[85vh] md:animate-none',
-        ].join(' ')}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="flex justify-center pt-3 pb-1 md:hidden">
-          <div className="w-10 h-1 bg-border rounded-full" />
-        </div>
-
-        <div className="p-5">
-          <div className="flex items-start justify-between gap-3 mb-4">
-            <div className="min-w-0">
-              <h2 className="text-lg font-bold text-text-primary">{card.name}</h2>
-              <p className="text-xs text-text-muted">#{card.number} · {setLang.toUpperCase()}</p>
-              <FallbackBadges card={card} className="mt-1" />
-            </div>
-            <button onClick={onClose} className="text-text-muted hover:text-text-primary"><X size={18} /></button>
-          </div>
-
-          <div className="space-y-4">
-            <form onSubmit={submitAddVersion} className="space-y-3 rounded-xl border border-brand-red/30 bg-bg-card p-3">
-              <p className="text-xs font-semibold text-text-muted mb-2 uppercase tracking-wide">{t('setDetail.addVersion')}</p>
-              <p className="text-xs text-text-secondary -mt-1">{t('collection.addAnotherVersionHelp')}</p>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label className="text-xs text-text-muted mb-1 block">{t('card.quantity')}</label>
-                  <input
-                    type="number"
-                    min="1"
-                    value={addQuantity}
-                    onChange={(e) => setAddQuantity(e.target.value)}
-                    className="input"
-                  />
-                </div>
-                <div>
-                  <label className="text-xs text-text-muted mb-1 block">{t('card.condition')}</label>
-                  <select value={addCondition} onChange={(e) => setAddCondition(e.target.value)} className="select">
-                    {CONDITIONS.map(condition => <option key={condition} value={condition}>{condition}</option>)}
-                  </select>
-                </div>
-              </div>
-
-              <div>
-                <label className="text-xs text-text-muted mb-1 block">✨ {t('card.variant')}</label>
-                <select value={addVariant} onChange={(e) => setAddVariant(e.target.value)} className="select">
-                  {variants.map(variant => <option key={variant} value={variant}>{variant}</option>)}
-                </select>
-              </div>
-
-              <div>
-                <label className="text-xs text-text-muted mb-1.5 block">🌐 {t('lang.selectLabel')}</label>
-                <TcgdexLanguageSelect value={addLang} onChange={setAddLang} className="select w-full" />
-              </div>
-
-              <div>
-                <label className="text-xs text-text-muted mb-1 block">{t('card.purchasePrice')}</label>
-                <MoneyInput
-                  placeholder={t('card.purchasePricePlaceholder')}
-                  value={addPrice}
-                  onChange={(e) => setAddPrice(e.target.value)}
-                />
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                <button type="submit" disabled={isAdding || !exchangeRateReady} className="btn-primary justify-center">
-                  <Plus size={14} /> {isAdding ? t('card.adding') : t('collection.addVersionToCollection')}
-                </button>
-                <button
-                  type="button"
-                  disabled={isAddingWishlist}
-                  className="btn-ghost justify-center"
-                  onClick={() => onAddWishlist({
-                    card,
-                    quantity: Math.max(1, Math.min(99, parseInt(addQuantity, 10) || 1)),
-                  })}
-                >
-                  <Heart size={14} /> {t('binderTypes.addToWishlist')}
-                </button>
-              </div>
-            </form>
-
-            {ownedItems.length > 0 && (
-              <div>
-                <p className="text-xs font-semibold text-text-muted mb-2 uppercase tracking-wide">{t('setDetail.ownedVersions')}</p>
-                <div className="space-y-2">
-                  {ownedItems.map(item => (
-                    <OwnedVersionRow
-                      key={item.id}
-                      item={item}
-                      onQuantityChange={onQuantityChange}
-                      onRemove={onRemove}
-                      isUpdating={isUpdatingQuantity}
-                      isRemoving={isRemoving}
-                      t={t}
-                    />
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
-    </div>,
-    document.body
-  )
-}
-
 export default function SetDetail() {
   const { setId } = useParams()
   const goBack = useDetailBackNavigation('sets', '/sets')
   useScrollToTopOnPush()
-  const { t, pricePrimaryField } = useSettings()
+  const { t, pricePrimaryField, formatPrice } = useSettings()
   const queryClient = useQueryClient()
   const [filter, setFilter] = useState('all')
   const [sortBy, setSortBy] = useState('number')
   const [rarityFilter, setRarityFilter] = useState('all')
   const [selectedCard, setSelectedCard] = useState(null)
+  const [selectedCardTab, setSelectedCardTab] = useState('add')
   const [binderPickerOpen, setBinderPickerOpen] = useState(false)
   const [badgeLegendOpen, setBadgeLegendOpen] = useState(false)
+  const [isReturningToSets, setIsReturningToSets] = useState(false)
+
+  const returnToSets = () => {
+    flushSync(() => setIsReturningToSets(true))
+    goBack()
+  }
 
   const { data, isLoading, error } = useQuery({
     queryKey: ['set-checklist', setId],
@@ -299,59 +103,6 @@ export default function SetDetail() {
   })
 
   const setLang = data?.set?.lang || 'en'
-
-  const addMutation = useMutation({
-    mutationFn: ({ card, quantity = 1, condition = 'NM', variant, lang = setLang, purchase_price }) => addToCollection({
-      card_id: card.id,
-      quantity,
-      condition,
-      variant: variant === undefined ? getDefaultVariantOrNull(card) : variant,
-      lang,
-      purchase_price,
-    }),
-    onSuccess: () => {
-      toast.success(t('card.addedToCollection'))
-      invalidateCardState(queryClient, { setId })
-      invalidateTcgdexFilterLanguages(queryClient)
-      setSelectedCard(null)
-    },
-    onError: () => toast.error(t('card.addFailed')),
-  })
-
-  const wishlistMutation = useMutation({
-    mutationFn: ({ card, quantity = 1 }) => addToWishlist({
-      card_id: card.id,
-      quantity,
-    }),
-    onSuccess: () => {
-      toast.success(t('card.addedToWishlist'))
-      invalidateCardState(queryClient, { setId })
-      invalidateTcgdexFilterLanguages(queryClient)
-      setSelectedCard(null)
-    },
-    onError: () => toast.error(t('card.wishlistFailed')),
-  })
-
-  const removeMutation = useMutation({
-    mutationFn: (item) => removeFromCollection(item.id),
-    onSuccess: () => {
-      toast.success(t('collection.removed'))
-      invalidateCardState(queryClient, { setId })
-      invalidateTcgdexFilterLanguages(queryClient)
-      setSelectedCard(null)
-    },
-    onError: () => toast.error(t('collection.removeFailed')),
-  })
-
-  const quantityMutation = useMutation({
-    mutationFn: ({ item, quantity }) => updateCollectionItem(item.id, { quantity }),
-    onSuccess: () => {
-      toast.success(t('collection.updated'))
-      invalidateCardState(queryClient, { setId })
-      invalidateTcgdexFilterLanguages(queryClient)
-    },
-    onError: () => toast.error(t('collection.updateFailed')),
-  })
 
   const bindersQuery = useQuery({
     queryKey: ['binders'],
@@ -385,6 +136,10 @@ export default function SetDetail() {
     addOwnedMutation.mutate(args)
   }
 
+  if (isReturningToSets) {
+    return <div className="fixed inset-0 z-40 bg-bg" aria-hidden="true" />
+  }
+
   if (isLoading) {
     return (
       <div className="space-y-4">
@@ -401,7 +156,7 @@ export default function SetDetail() {
     return (
       <div className="card text-center py-12">
         <p className="text-brand-red">{t('setDetail.loadFailed')} {error.message}</p>
-        <button onClick={goBack} className="btn-ghost mt-4 mx-auto">
+        <button onClick={returnToSets} className="btn-ghost mt-4 mx-auto">
           <ArrowLeft size={16} /> {t('setDetail.goBack')}
         </button>
       </div>
@@ -426,7 +181,7 @@ export default function SetDetail() {
 
   return (
     <div className="space-y-4 pb-2">
-      <button onClick={goBack} className="btn-ghost text-sm py-1.5">
+      <button onClick={returnToSets} className="btn-ghost text-sm py-1.5">
         <ArrowLeft size={14} /> {t('nav.sets')}
       </button>
 
@@ -531,7 +286,7 @@ export default function SetDetail() {
           <p className="mb-3 text-xs font-semibold uppercase tracking-wide text-text-muted">
             {t('setDetail.badgeLegend')}
           </p>
-          <CardStateLegend />
+          <CardLegend collapsible={false} />
         </div>
       )}
 
@@ -566,63 +321,31 @@ export default function SetDetail() {
       {/* Card Grid */}
       <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-8 gap-2">
         {filteredCards.map((card) => (
-          <div key={card.id}
-            onClick={() => setSelectedCard(card)}
-            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') setSelectedCard(card) }}
-            role="button"
-            tabIndex={0}
-            className={clsx(
-              'relative group rounded-lg overflow-hidden transition-all duration-200',
-              getCardVariantEffectClass(card),
-              card.owned
-                ? 'ring-2 ring-green/50 hover:ring-green cursor-pointer'
-                : 'opacity-60 hover:opacity-90 ring-1 ring-brand-red/30 hover:ring-brand-red/60 cursor-pointer'
-            )}>
-            {resolveCardImageUrl(card) ? (
-              <img src={resolveCardImageUrl(card)} alt={card.name} className="w-full aspect-[2.5/3.5] object-cover" loading="lazy" />
-            ) : (
-              <div className="w-full aspect-[2.5/3.5] bg-bg-card flex items-center justify-center text-xs text-text-muted p-1 text-center">
-                {card.name}
-              </div>
-            )}
-
-            <CardStateIndicators card={card} compact className="absolute left-1 right-1 top-1 z-10" />
-            <div className="absolute left-1 right-1 bottom-6 z-10 flex flex-col items-center gap-1 pointer-events-none">
-              <FallbackBadges card={card} className="justify-center" compact variant="overlay" />
-            </div>
-
-            {/* Above the pills (z-10) so hovering dims them along with the art, rather
-                than leaving them lit on top of the overlay. */}
-            <div className="absolute inset-0 z-20 bg-black/0 group-hover:bg-black/40 transition-all flex flex-col items-center justify-center gap-1 opacity-0 group-hover:opacity-100">
-              <p className="text-white text-xs font-medium text-center px-1 line-clamp-2">{card.name}</p>
-              <button onClick={(e) => { e.stopPropagation(); setSelectedCard(card) }}
-                className="bg-brand-red text-white rounded-full p-1">
-                <Plus size={12} />
-              </button>
-            </div>
-
-
-            <div className="absolute bottom-0 left-0 right-0 z-10 bg-black/60 text-center text-xs text-text-secondary py-0.5">
-              #{card.number}
-            </div>
-          </div>
+          <CardDisplay
+            key={card.id}
+            card={card}
+            image={resolveCardImageUrl(card)}
+            price={setSortPrice(card, pricePrimaryField) > 0 ? formatPrice(setSortPrice(card, pricePrimaryField)) : null}
+            dimWhenUnowned
+            onClick={() => {
+              setSelectedCardTab('add')
+              setSelectedCard(card)
+            }}
+            onAdd={() => {
+              setSelectedCardTab('add')
+              setSelectedCard(card)
+            }}
+          />
         ))}
       </div>
 
-      <SetCardActionModal
+      {selectedCard && <CardModal
+        key={selectedCard.id}
         card={selectedCard}
-        setLang={setLang}
+        defaultLang={setLang}
+        initialTab={selectedCardTab}
         onClose={() => setSelectedCard(null)}
-        onAdd={(payload) => addMutation.mutate(payload)}
-        onAddWishlist={(payload) => wishlistMutation.mutate(payload)}
-        onQuantityChange={(item, quantity) => quantityMutation.mutate({ item, quantity })}
-        onRemove={(item) => removeMutation.mutate(item)}
-        isAdding={addMutation.isPending}
-        isAddingWishlist={wishlistMutation.isPending}
-        isUpdatingQuantity={quantityMutation.isPending}
-        isRemoving={removeMutation.isPending}
-        t={t}
-      />
+      />}
 
       {binderPickerOpen && createPortal(
         <div

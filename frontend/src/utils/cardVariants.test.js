@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { getOwnedVariants } from './cardVariants'
+import { getAvailableVariants, getOwnedVariants } from './cardVariants'
 
 const row = (over = {}) => ({
   id: 1, card_id: 'sv01-003_en', card: { id: 'sv01-003_en', name: 'Card' },
@@ -89,7 +89,28 @@ describe('getOwnedVariants', () => {
   })
 })
 
-import { getCardOwnedVariants, hasGenericOwnership } from './cardVariants'
+describe('getAvailableVariants', () => {
+  it('uses TCGplayer pricing as evidence when TCGdex flags contradict it', () => {
+    expect(getAvailableVariants({
+      variants_normal: true,
+      variants_reverse: false,
+      variants_holo: false,
+      price_tcg_reverse_market: 0.22,
+      price_tcg_holo_market: 0.41,
+    })).toEqual(['Normal', 'Reverse Holo', 'Holo'])
+  })
+
+  it('does not infer a variant from missing or zero prices', () => {
+    expect(getAvailableVariants({
+      variants_normal: false,
+      variants_reverse: false,
+      variants_holo: false,
+      price_tcg_reverse_market: 0,
+    })).toEqual([])
+  })
+})
+
+import { getCardOwnedVariants } from './cardVariants'
 
 describe('card tile ownership normalization', () => {
   it('prefers owned_variants over owned_items', () => {
@@ -102,9 +123,8 @@ describe('card tile ownership normalization', () => {
       .toEqual([{ variant: 'Reverse Holo', quantity: 1 }])
   })
 
-  it('recognizes generic owned and quantity fallbacks without inventing a variant', () => {
+  it('does not invent a variant from generic ownership totals', () => {
     expect(getCardOwnedVariants({ owned: true })).toEqual([])
-    expect(hasGenericOwnership({ owned: true })).toBe(true)
-    expect(hasGenericOwnership({ owned_quantity: 3 })).toBe(true)
+    expect(getCardOwnedVariants({ owned_quantity: 3 })).toEqual([])
   })
 })

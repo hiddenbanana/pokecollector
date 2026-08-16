@@ -255,8 +255,13 @@ def _serialize_card(bc: BinderCard, show_values: bool) -> dict:
         "set_name": card.set_ref.name if card.set_ref else None,
         "number": card.number,
         "rarity": card.rarity,
+        "is_custom": bool(card.is_custom),
         "lang": card.lang,
         "variant": variant,
+        "data_source_lang": card.data_source_lang,
+        "price_source_lang": card.price_source_lang,
+        "image_source_lang": card.image_source_lang,
+        "has_custom_image_fallback": bool(card.custom_image_url and not (card.images_small or card.images_large)),
         "quantity": quantity,
         "market_value": value,
     }

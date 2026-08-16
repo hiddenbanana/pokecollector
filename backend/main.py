@@ -45,6 +45,16 @@ def read_app_version() -> str:
 async def lifespan(app: FastAPI):
     # Startup
     logger.info("Starting Pokemon TCG Collection API...")
+    from api.auth import env_user_mode
+    _forced_mode = env_user_mode(warn_invalid=True)
+    if _forced_mode == "single":
+        logger.warning(
+            "USER_MODE=single: single-user mode is forced and the login screen is disabled "
+            "regardless of the stored setting. This is a local recovery hatch - unset it once "
+            "you have regained access, and do not leave it set on a public install."
+        )
+    elif _forced_mode == "multi":
+        logger.info("USER_MODE=multi: multi-user mode is forced; the in-app toggle is disabled.")
     current_version = read_app_version()
     from database import DATABASE_URL, SessionLocal, engine, init_db
     from services.auth import bootstrap_admin
@@ -138,7 +148,7 @@ async def debug_request_logging(request: Request, call_next):
     return response
 
 # Include routers
-from api import auth, cards, collection, sets, wishlist, binders, dashboard, analytics, sync, products, trades, export, backup, settings, images, social, pokedex, public, profile
+from api import auth, cards, collection, sets, wishlist, binders, dashboard, analytics, sync, products, trades, export, backup, settings, images, social, pokedex, public, profile, scan_jobs
 from api.github import router as github_router
 from api.recognize import router as recognize_router
 
@@ -172,6 +182,7 @@ async def login_rate_limit(request: Request, call_next):
     return await call_next(request)
 app.include_router(cards.router, prefix="/api/cards", tags=["cards"])
 app.include_router(recognize_router, prefix="/api/cards", tags=["recognize"])
+app.include_router(scan_jobs.router, prefix="/api/cards", tags=["scan-jobs"])
 app.include_router(collection.router, prefix="/api/collection", tags=["collection"])
 app.include_router(sets.router, prefix="/api/sets", tags=["sets"])
 app.include_router(wishlist.router, prefix="/api/wishlist", tags=["wishlist"])

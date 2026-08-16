@@ -39,6 +39,14 @@ export default function FallbackBadges({ card, className = '', compact = false, 
       ? 'bg-emerald-950/95 text-emerald-50 border border-emerald-200/80'
       : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'),
   )
+  const dotClass = (tone) => clsx(
+    'mr-1 inline-block h-1.5 w-1.5 shrink-0 rounded-full',
+    tone === 'data' && 'bg-purple-300',
+    tone === 'price' && 'bg-amber-300',
+    tone === 'image' && 'bg-sky-300',
+    tone === 'customImage' && 'bg-violet-300',
+    tone === 'provider' && 'bg-emerald-300',
+  )
 
   return (
     <div className={clsx('flex flex-wrap items-center gap-1', className)}>
@@ -47,6 +55,7 @@ export default function FallbackBadges({ card, className = '', compact = false, 
           className={badgeClass('data')}
           title={t('fallback.dataFrom').replace('{lang}', sourceLabel(dataLang))}
         >
+          <span className={dotClass('data')} aria-hidden />
           {t('fallback.data')} {sourceLabel(dataLang)}
         </span>
       )}
@@ -55,6 +64,7 @@ export default function FallbackBadges({ card, className = '', compact = false, 
           className={badgeClass('provider')}
           title={`Card data via ${providerLabel(provider)}`}
         >
+          <span className={dotClass('provider')} aria-hidden />
           {providerLabel(provider)}
         </span>
       )}
@@ -63,6 +73,7 @@ export default function FallbackBadges({ card, className = '', compact = false, 
           className={badgeClass('price')}
           title={t('fallback.priceFrom').replace('{lang}', sourceLabel(priceLang))}
         >
+          <span className={dotClass('price')} aria-hidden />
           {t('fallback.price')} {sourceLabel(priceLang)}
         </span>
       )}
@@ -71,6 +82,7 @@ export default function FallbackBadges({ card, className = '', compact = false, 
           className={badgeClass('image')}
           title={t('fallback.imageFrom').replace('{lang}', sourceLabel(imageLang))}
         >
+          <span className={dotClass('image')} aria-hidden />
           {t('fallback.image')} {sourceLabel(imageLang)}
         </span>
       )}
@@ -79,6 +91,7 @@ export default function FallbackBadges({ card, className = '', compact = false, 
           className={badgeClass('customImage')}
           title={t('fallback.customImageDesc')}
         >
+          <span className={dotClass('customImage')} aria-hidden />
           🖼 {t('fallback.customImage')}
         </span>
       )}

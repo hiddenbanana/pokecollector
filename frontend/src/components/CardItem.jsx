@@ -3,35 +3,23 @@ import { createPortal } from 'react-dom'
 import { useNavigate } from 'react-router-dom'
 import { useMutation, useQueryClient, useQuery } from '@tanstack/react-query'
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts'
-import { Plus, Heart, BookOpen, X, PenLine, Pencil, Trash2, ExternalLink } from 'lucide-react'
-import { addToCollection, addToWishlist, createCustomCard, updateCustomCard, updateCardCustomImage, deleteCustomCard, getSets, getPriceHistory } from '../api/client'
+import { Plus, Heart, X, PenLine, Pencil, Trash2, ExternalLink } from 'lucide-react'
+import { addToCollection, addToWishlist, cloneCustomCard, createCustomCard, updateCustomCard, updateCardCustomImage, deleteCustomCard, getSets, getPriceHistory, updateCollectionItem, removeFromCollection } from '../api/client'
+import { useAuth } from '../contexts/AuthContext'
 import { useSettings } from '../contexts/SettingsContext'
+import { useConfirmDialog } from '../contexts/ConfirmDialogContext'
 import toast from 'react-hot-toast'
 import clsx from 'clsx'
-import { useTilt } from '../hooks/useTilt'
 import { cardImageUrl, resolveCardImageUrl } from '../utils/imageUrl'
-import { CARD_VARIANTS, getAvailableVariants, getDefaultVariant, getDefaultVariantOrNull } from '../utils/cardVariants'
-import FallbackBadges from './FallbackBadges'
+import { CARD_VARIANTS, getAvailableVariants, getDefaultVariant } from '../utils/cardVariants'
 import MoneyInput from './MoneyInput'
 import { getEffectiveCardPrice } from '../utils/prices'
-import { tcgdexLanguageBadgeClass, tcgdexLanguageLabel, getTcgdexLanguage } from '../utils/tcgdexLanguages'
+import { tcgdexLanguageLabel } from '../utils/tcgdexLanguages'
+import TcgdexLanguageSelect from './TcgdexLanguageSelect'
 import { invalidateCardState, invalidateTcgdexFilterLanguages } from '../utils/queryInvalidation'
 import { parseMoneyInputValue } from '../utils/moneyInput'
 import { cardmarketLinks } from '../utils/cardmarket'
-import CardStateIndicators from './CardStateIndicators'
-import { getCardVariantEffectClass } from '../utils/cardVariantEffect'
-
-function askWishlistQuantity(t, defaultQuantity = 1) {
-  const initialQuantity = Math.max(1, Math.min(99, parseInt(defaultQuantity, 10) || 1))
-  const input = window.prompt(t('wishlist.quantityPrompt'), String(initialQuantity))
-  if (input === null) return null
-  const quantity = parseInt(input, 10)
-  if (!Number.isInteger(quantity) || quantity < 1 || quantity > 99) {
-    toast.error(t('wishlist.quantityInvalid'))
-    return null
-  }
-  return quantity
-}
+import UnifiedCard, { UnifiedCardDialog } from './UnifiedCard'
 
 const RARITY_COLORS = {
   'Common': 'text-text-secondary',
@@ -67,6 +55,7 @@ const POKEMON_TYPES = ['Fire', 'Water', 'Grass', 'Lightning', 'Psychic', 'Fighti
 
 export function CustomCardModal({ onClose, onCreated, sets: setsProp = [], autoAddCollection = false, editCard = null }) {
   const { t, settings, exchangeRate, exchangeRateReady } = useSettings()
+  const confirmDialog = useConfirmDialog()
   const [name, setName] = useState(editCard?.name || '')
   const [setChoice, setSetChoice] = useState('')
   const [customSetId, setCustomSetId] = useState('')
@@ -76,6 +65,7 @@ export function CustomCardModal({ onClose, onCreated, sets: setsProp = [], autoA
   const [hp, setHp] = useState(editCard?.hp || '')
   const [artist, setArtist] = useState(editCard?.artist || '')
   const [imageUrl, setImageUrl] = useState(editCard?.images_small || editCard?.image_url || '')
+  const [isSharedTemplate, setIsSharedTemplate] = useState(editCard?.is_shared_template || false)
 
   const [createdCard, setCreatedCard] = useState(null)
   const [quantity, setQuantity] = useState(1)
@@ -180,6 +170,7 @@ export function CustomCardModal({ onClose, onCreated, sets: setsProp = [], autoA
       artist: artist.trim() || undefined,
       image_url: imageUrl.trim() || undefined,
       lang: selectedSet?.lang || 'en',
+      is_shared_template: isSharedTemplate,
     }
     if (isEditMode) {
       updateMutation.mutate(payload)
@@ -203,9 +194,15 @@ export function CustomCardModal({ onClose, onCreated, sets: setsProp = [], autoA
     setSelectedTypes(prev => prev.includes(tp) ? prev.filter(t => t !== tp) : [...prev, tp])
   }
 
-  const handleDelete = () => {
+  const handleDelete = async () => {
     if (!editCard) return
-    if (!window.confirm(t('common.confirm_delete'))) return
+    const confirmed = await confirmDialog({
+      title: t('common.delete'),
+      message: t('common.confirm_delete'),
+      confirmLabel: t('common.delete'),
+      destructive: true,
+    })
+    if (!confirmed) return
     deleteMutation.mutate()
   }
 
@@ -243,6 +240,18 @@ export function CustomCardModal({ onClose, onCreated, sets: setsProp = [], autoA
                 <input type="text" required placeholder={t('cardSearch.customNamePlaceholder')} value={name}
                   onChange={(e) => setName(e.target.value)} className="input" />
               </div>
+              <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-border bg-bg-card p-3">
+                <input
+                  type="checkbox"
+                  checked={isSharedTemplate}
+                  onChange={(event) => setIsSharedTemplate(event.target.checked)}
+                  className="mt-0.5 h-4 w-4 accent-brand-red"
+                />
+                <span className="min-w-0">
+                  <span className="block text-sm font-semibold text-text-primary">{t('cardSearch.shareAsTemplate')}</span>
+                  <span className="block text-xs text-text-muted">{t('cardSearch.shareAsTemplateHelp')}</span>
+                </span>
+              </label>
               <div>
                 <label className="text-xs text-text-secondary mb-1 block">{t('common.set')}</label>
                 <select className="select" value={setChoice} onChange={(e) => setSetChoice(e.target.value)}>
@@ -388,36 +397,41 @@ export function CustomCardModal({ onClose, onCreated, sets: setsProp = [], autoA
   )
 }
 
-export const CardItem = memo(function CardItem({ card, showActions = true, onAddToBinder = null, compact = false, lang = null }) {
+export const CardItem = memo(function CardItem({ card, showActions = true, onAddToBinder = null, compact = false, lang = null, dimWhenUnowned = false }) {
   const [showModal, setShowModal] = useState(false)
   const [showEditModal, setShowEditModal] = useState(false)
+  const [clonedCard, setClonedCard] = useState(null)
+  const [modalTab, setModalTab] = useState('overview')
   const { t, pricePrimary, pricePrimaryField, formatPrice } = useSettings()
   const queryClient = useQueryClient()
+  const { user } = useAuth()
+  const ownsCustomCard = Boolean(
+    card.is_custom
+    && (card.is_custom_owner || Number(card.custom_owner_id) === Number(user?.id))
+  )
+  const isForeignTemplate = Boolean(card.is_custom && card.is_shared_template && !ownsCustomCard)
 
-  const addMutation = useMutation({
-    mutationFn: (data) => addToCollection(data),
-    onSuccess: () => {
-      toast.success(`${card.name} ${t('card.addedToCollection')}`)
+  const cloneMutation = useMutation({
+    mutationFn: () => cloneCustomCard(card.id),
+    onSuccess: (clone) => {
+      setClonedCard(clone)
+      queryClient.invalidateQueries({ queryKey: ['custom-cards'] })
       invalidateCardState(queryClient)
-      invalidateTcgdexFilterLanguages(queryClient)
+      if (onAddToBinder) {
+        onAddToBinder(clone.id)
+      } else {
+        setModalTab('add')
+        setShowModal(true)
+      }
+      toast.success(t('cardSearch.templateCopied'))
     },
-    onError: () => toast.error(t('card.addFailed')),
-  })
-
-  const wishlistMutation = useMutation({
-    mutationFn: (data) => addToWishlist(data),
-    onSuccess: () => {
-      toast.success(`${card.name} ${t('card.addedToWishlist')}`)
-      invalidateCardState(queryClient)
-      invalidateTcgdexFilterLanguages(queryClient)
+    onError: (err) => {
+      const detail = err?.response?.data?.detail || t('common.error')
+      toast.error(typeof detail === 'string' ? detail : detail?.message)
     },
-    onError: () => toast.error(t('card.wishlistFailed')),
   })
 
   const cardImage = card.images?.small || resolveCardImageUrl(card) || (card.image ? `${card.image}/low.webp` : null)
-  const cardName = card.name
-  const cardRarity = card.rarity
-  const setName = card.set?.name || card.set_ref?.name || ''
   const selectedPrice = getEffectiveCardPrice(card, null, pricePrimaryField)
   const price = selectedPrice > 0
     ? selectedPrice
@@ -425,115 +439,47 @@ export const CardItem = memo(function CardItem({ card, showActions = true, onAdd
       ?? card.cardmarket?.prices?.trendPrice
       ?? card.price_market
       ?? card.price_trend)
-
-  const rarityColor = RARITY_COLORS[cardRarity] || 'text-text-secondary'
-  const variantEffectClass = getCardVariantEffectClass(card)
-  const { ref: tiltRef, onMouseMove: tiltMove, onMouseLeave: tiltLeave } = useTilt(10)
-
-  if (compact) {
-    return (
-      <div ref={tiltRef} className="card cursor-pointer group p-2 hover:border-brand-red/20 transition-all" onClick={() => setShowModal(true)} onMouseMove={tiltMove} onMouseLeave={tiltLeave}>
-        <div className={clsx('relative aspect-[2.5/3.5] w-full rounded-xl overflow-hidden ring-1 ring-white/5 group-hover:ring-2 group-hover:ring-brand-red/30 transition-all duration-200', variantEffectClass)}>
-          <CardStateIndicators card={card} compact className="absolute left-1.5 right-1.5 top-1.5 z-10" />
-          {cardImage ? (
-            <img src={cardImage} alt={cardName} className="w-full h-full object-cover shadow-lg group-hover:scale-[1.02] transition-transform duration-300" loading="lazy" />
-          ) : (
-            <div className="w-full h-full bg-bg-surface rounded flex items-center justify-center text-text-muted text-xs">
-              {t('common.noImage')}
-            </div>
-          )}
-        </div>
-      </div>
-    )
+  const openModal = (tab = 'overview') => {
+    setModalTab(tab)
+    setShowModal(true)
   }
+  const languageLabel = lang ? tcgdexLanguageLabel(lang) : null
+  const formattedPrice = price ? formatPrice(price) : null
 
   return (
     <>
-      <div ref={tiltRef} className="card cursor-pointer group hover:border-brand-red/20 transition-all" onClick={() => setShowModal(true)} onMouseMove={tiltMove} onMouseLeave={tiltLeave}>
-        <div className={clsx('relative aspect-[2.5/3.5] w-full mb-3 rounded-xl overflow-hidden ring-1 ring-white/5 group-hover:ring-2 group-hover:ring-brand-red/30 transition-all duration-200', variantEffectClass)}>
-          <CardStateIndicators card={card} className="absolute left-2 right-2 top-2 z-10" />
-          {cardImage ? (
-            <img src={cardImage} alt={cardName} className="w-full h-full object-cover shadow-lg group-hover:scale-[1.02] transition-transform duration-300" loading="lazy" />
-          ) : (
-            <div className="w-full h-full bg-bg-surface rounded flex items-center justify-center text-text-muted text-sm">
-              {t('common.noImage')}
-            </div>
-          )}
-        </div>
-
-        <div className="space-y-1 min-w-0">
-          <div className="flex items-center gap-1">
-            <h3 className="text-sm font-medium text-text-primary truncate">{cardName}</h3>
-            {card.is_custom && (
-              <span className="flex-shrink-0 text-xs bg-yellow/20 text-yellow px-1 py-0.5 rounded" title={t('migration.custom')}>✏️</span>
-            )}
-            {lang && (
-              <span className={clsx(
-                'flex-shrink-0 text-[10px] font-black px-1 py-0.5 rounded leading-none',
-                tcgdexLanguageBadgeClass(lang)
-              )} title={getTcgdexLanguage(lang).name}>
-                {tcgdexLanguageLabel(lang)}
-              </span>
-            )}
-            <FallbackBadges card={card} compact />
-          </div>
-          {setName && <p className="text-xs text-text-muted truncate">{setName}</p>}
-
-          {/* Card ID: "OBF 125" format */}
-          {(() => {
-            const setCode = card.set?.id?.toUpperCase() || ''
-            const localNum = card.localId || card.number || ''
-            const cardIdLabel = `${setCode} ${localNum}`.trim()
-            return cardIdLabel ? (
-              <p className="text-[10px] font-mono text-brand-red/70 font-semibold">{cardIdLabel}</p>
-            ) : null
-          })()}
-
-          <div className="flex items-center justify-between">
-            {cardRarity && (
-              <span className={clsx('text-xs truncate', rarityColor)}>{cardRarity}</span>
-            )}
-            {price && (
-              <span className="text-xs font-bold text-green">{formatPrice(price)}</span>
-            )}
-          </div>
-        </div>
-
-        {showActions && (
-          <div className="mt-3 flex gap-1.5 opacity-0 group-hover:opacity-100 transition-opacity">
-            <button
-              className="flex-1 bg-brand-red/20 hover:bg-brand-red/40 text-brand-red text-xs py-1.5 rounded-lg font-medium transition-all flex items-center justify-center gap-1"
-              onClick={(e) => {
-                e.stopPropagation()
-                addMutation.mutate({ card_id: card.id, quantity: 1, condition: 'NM', variant: getDefaultVariantOrNull(card), lang: card.lang || 'en' })
-              }}>
-              <Plus size={12} /> {t('common.add')}
-            </button>
-            <button
-              className="bg-bg-surface hover:bg-bg-elevated text-text-secondary hover:text-pink-400 text-xs px-2 py-1.5 rounded-lg transition-all"
-              onClick={(e) => {
-                e.stopPropagation()
-                const wishlistQuantity = askWishlistQuantity(t, 1)
-                if (wishlistQuantity) wishlistMutation.mutate({ card_id: card.id, quantity: wishlistQuantity })
-              }}>
-              <Heart size={12} />
-            </button>
-            {onAddToBinder && (
-              <button
-                className="bg-bg-surface hover:bg-bg-elevated text-text-secondary hover:text-blue text-xs px-2 py-1.5 rounded-lg transition-all"
-                onClick={(e) => { e.stopPropagation(); onAddToBinder(card.id) }}>
-                <BookOpen size={12} />
-              </button>
-            )}
-          </div>
+      <UnifiedCard
+        card={card}
+        image={cardImage}
+        price={formattedPrice}
+        languageLabel={languageLabel}
+        compact={compact}
+        dimWhenUnowned={dimWhenUnowned}
+        onClick={() => openModal(
+          isForeignTemplate
+            ? 'overview'
+            : showActions && !onAddToBinder
+              ? 'add'
+              : 'overview'
         )}
-      </div>
+        onAdd={showActions
+          ? () => {
+              if (isForeignTemplate) cloneMutation.mutate()
+              else if (onAddToBinder) onAddToBinder(card.id)
+              else openModal('add')
+            }
+          : undefined}
+      />
 
       {showModal && (
         <CardModal
-          card={card}
+          card={clonedCard || card}
           onClose={() => setShowModal(false)}
-          onEdit={card.is_custom ? () => { setShowModal(false); setShowEditModal(true) } : undefined}
+          onEdit={ownsCustomCard ? () => { setShowModal(false); setShowEditModal(true) } : undefined}
+          isForeignTemplate={!clonedCard && isForeignTemplate}
+          onCopyTemplate={() => cloneMutation.mutate()}
+          copyTemplatePending={cloneMutation.isPending}
+          initialTab={modalTab}
         />
       )}
       {showEditModal && (
@@ -551,28 +497,80 @@ export const CardItem = memo(function CardItem({ card, showActions = true, onAdd
   )
 })
 
-export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItems = null }) {
+function OwnedVersionRow({ item, onQuantityChange, onRemove, isUpdating, isRemoving, t }) {
+  const [quantity, setQuantity] = useState(item.quantity || 1)
+
+  useEffect(() => {
+    setQuantity(item.quantity || 1)
+  }, [item.id, item.quantity])
+
+  const commitQuantity = () => {
+    const nextQuantity = Math.max(1, parseInt(quantity, 10) || 1)
+    setQuantity(nextQuantity)
+    if (nextQuantity !== item.quantity) onQuantityChange(item, nextQuantity)
+  }
+
+  return (
+    <div className="flex items-center gap-2 rounded-xl bg-bg-card border border-border p-2">
+      <div className="flex-1 min-w-0">
+        <p className="text-sm text-text-primary font-medium truncate">
+          {[item.variant || 'Normal', item.condition].filter(Boolean).join(' · ')}
+        </p>
+      </div>
+      <input
+        type="number"
+        min="1"
+        value={quantity}
+        onChange={(event) => setQuantity(event.target.value)}
+        onBlur={commitQuantity}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter') event.currentTarget.blur()
+        }}
+        disabled={isUpdating || isRemoving}
+        className="input text-center px-2 py-1.5"
+        style={{ width: '4.25rem', colorScheme: 'dark' }}
+        aria-label={t('card.quantity')}
+        title={t('card.quantity')}
+      />
+      <button
+        type="button"
+        onClick={() => onRemove(item)}
+        disabled={isRemoving}
+        className="btn-ghost text-brand-red border-brand-red/30 hover:bg-brand-red/10 px-2 py-1.5"
+        title={t('collection.remove')}
+      >
+        <Trash2 size={14} />
+      </button>
+    </div>
+  )
+}
+
+export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItems = null, initialTab = 'overview', isForeignTemplate = false, onCopyTemplate, copyTemplatePending = false, image = null, imageOverlay = null, imageAccessory = null }) {
   if (!card || !card.id) return null
 
+  const [activeTab, setActiveTab] = useState(initialTab)
   const [quantity, setQuantity] = useState(1)
   const [condition, setCondition] = useState('NM')
   const [variant, setVariant] = useState(() => getDefaultVariant(card))
+  const [collectionLang, setCollectionLang] = useState(card.lang || defaultLang || 'en')
   const [purchasePrice, setPurchasePrice] = useState('')
   const [resolvedCardId, setResolvedCardId] = useState(card.id)
   const [customImageUrl, setCustomImageUrl] = useState(card.custom_image_url || '')
   const [savedCustomImageUrl, setSavedCustomImageUrl] = useState(card.custom_image_url || '')
   const [customImageVersion, setCustomImageVersion] = useState(0)
+  const [localOwnedItems, setLocalOwnedItems] = useState(() => ownedItems || card.owned_items || [])
   const customImageInputId = useId()
-  const { t, settings, formatPrice, formatUsdPrice, pricePrimary, pricePrimaryField, exchangeRate, exchangeRateReady } = useSettings()
+  const { t, formatPrice, formatUsdPrice, pricePrimary, pricePrimaryField, exchangeRate, exchangeRateReady } = useSettings()
   const queryClient = useQueryClient()
   const navigate = useNavigate()
 
-  const { data: modalSets = [] } = useQuery({
-    queryKey: ['sets', settings.language || 'en'],
-    queryFn: () => getSets().then(r => r.data),
-    enabled: Boolean(card.set_ref?.id || card.set?.id || card.set_id),
-    staleTime: 5 * 60 * 1000,
-  })
+  useEffect(() => {
+    setActiveTab(initialTab)
+  }, [card.id, initialTab])
+
+  useEffect(() => {
+    setResolvedCardId(card.id)
+  }, [card.id])
 
   // Price history chart
   const cardIdForHistory = card?.card_id || (typeof card?.id === 'string' ? card.id : null)
@@ -590,6 +588,14 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
     setSavedCustomImageUrl(nextUrl)
   }, [card.id, card.custom_image_url])
 
+  useEffect(() => {
+    setCollectionLang(card.lang || defaultLang || 'en')
+  }, [card.id, card.lang, defaultLang])
+
+  useEffect(() => {
+    setLocalOwnedItems(ownedItems || card.owned_items || [])
+  }, [card.id, card.owned_items, ownedItems])
+
   const safePriceHistory = Array.isArray(priceHistory) ? priceHistory : []
   const hasApiImage = Boolean(card?.images?.large || card?.images_large || card?.images?.small || card?.images_small || card?.image)
   const customImageCardId = card?.card_id || card?.id
@@ -597,7 +603,9 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
   const customImageProxyUrl = canEditCustomImage && savedCustomImageUrl
     ? `${cardImageUrl(customImageCardId, 'large')}?v=${customImageVersion}`
     : null
-  const cardImage = card?.images?.large
+  const manualImageProxyUrl = card.is_custom ? resolveCardImageUrl(card, 'large') : null
+  const cardImage = manualImageProxyUrl
+    || card?.images?.large
     || card?.images_large
     || (card?.image ? `${card.image}/high.webp` : null)
     || card?.images?.small
@@ -605,20 +613,6 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
     || customImageProxyUrl
     || resolveCardImageUrl(card, 'large')
     || resolveCardImageUrl(card)
-  const setName = card.set?.name || card.set_ref?.name
-  const setCandidates = [
-    card.set_ref?.id,
-    card.set_ref?.tcg_set_id,
-    card.set?.id,
-    card.set?.tcg_set_id,
-    card.set_id,
-  ].filter(Boolean)
-  const setLanguage = card.set_ref?.lang || card.set?.lang || card.lang || defaultLang
-  const setDetailId = card.set_ref?.id
-    || modalSets.find(set => setCandidates.includes(set.id) && (!setLanguage || set.lang === setLanguage))?.id
-    || modalSets.find(set => setCandidates.includes(set.tcg_set_id) && (!setLanguage || set.lang === setLanguage))?.id
-    || modalSets.find(set => setCandidates.includes(set.id) || setCandidates.includes(set.tcg_set_id))?.id
-    || null
   const dexIds = [...new Set(
     (Array.isArray(card.dex_ids) ? card.dex_ids : card.dex_id != null ? [card.dex_id] : [])
       .map(Number)
@@ -628,8 +622,9 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
     onClose()
     navigate(target)
   }
-  const modalOwnedItems = ownedItems || card.owned_items || []
-  const ownedQuantity = card.owned_quantity ?? modalOwnedItems.reduce((sum, item) => sum + (item.quantity || 0), 0)
+  const modalOwnedItems = localOwnedItems
+  const detailedOwnedQuantity = modalOwnedItems.reduce((sum, item) => sum + (Number(item.quantity) || 0), 0)
+  const ownedQuantity = modalOwnedItems.length > 0 ? detailedOwnedQuantity : (card.owned_quantity ?? 0)
   const availableVariants = getAvailableVariants(card)
   const selectableVariants = availableVariants.length > 0 ? availableVariants : CARD_VARIANTS
   const availableVariantKey = availableVariants.join('|')
@@ -661,6 +656,32 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
       onClose()
     },
     onError: () => toast.error(t('card.wishlistFailed')),
+  })
+
+  const quantityMutation = useMutation({
+    mutationFn: ({ item, quantity: nextQuantity }) => updateCollectionItem(item.id, { quantity: nextQuantity }),
+    onSuccess: (_response, { item, quantity: nextQuantity }) => {
+      setLocalOwnedItems(current => current.map(row => (
+        row.id === item.id ? { ...row, quantity: nextQuantity } : row
+      )))
+      toast.success(t('collection.updated'))
+      invalidateCardState(queryClient)
+      invalidateTcgdexFilterLanguages(queryClient)
+    },
+    onError: () => toast.error(t('collection.updateFailed')),
+  })
+
+  const removeMutation = useMutation({
+    mutationFn: (item) => removeFromCollection(item.id),
+    onSuccess: (_response, item) => {
+      const remaining = localOwnedItems.filter(row => row.id !== item.id)
+      setLocalOwnedItems(remaining)
+      if (remaining.length === 0) setActiveTab('add')
+      toast.success(t('collection.removed'))
+      invalidateCardState(queryClient)
+      invalidateTcgdexFilterLanguages(queryClient)
+    },
+    onError: () => toast.error(t('collection.removeFailed')),
   })
 
   const customImageMutation = useMutation({
@@ -724,91 +745,47 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
   const historyPriceField = ['price_market', 'price_trend', 'price_low'].includes(pricePrimaryField) ? pricePrimaryField : 'price_market'
   const historyDataKey = historyPriceField
   const historyPriceLabel = pricePrimaryField === historyPriceField ? t(`prices.${pricePrimary}`) : t('prices.avg')
+  const modalTabs = [
+    { id: 'overview', label: t('cardTabs.overview') },
+    { id: 'prices', label: t('cardTabs.prices') },
+    ...(ownedQuantity > 0 ? [{ id: 'owned', label: t('cardTabs.owned') }] : []),
+    ...(!isForeignTemplate ? [
+      { id: 'add', label: t('cardTabs.add') },
+      { id: 'wishlist', label: t('cardTabs.wishlist') },
+    ] : []),
+  ]
 
-  return createPortal(
-    <div className="fixed inset-0 z-50 bg-black/60 md:flex md:items-center md:justify-center md:bg-black/80 md:backdrop-blur-sm"
-      onClick={onClose}>
-      <div className={[
-        'fixed bottom-0 left-0 right-0 rounded-t-2xl max-h-[90dvh] overflow-y-auto',
-        'bg-bg-surface border-t border-border more-sheet-enter',
-        'md:static md:rounded-2xl md:border md:max-w-2xl md:w-full md:max-h-[85vh] md:animate-none',
-      ].join(' ')} onClick={(e) => e.stopPropagation()}>
-        <div className="flex justify-center pt-3 pb-1 md:hidden">
-          <div className="w-10 h-1 bg-border rounded-full" />
-        </div>
+  return (
+    <UnifiedCardDialog
+      card={card}
+      image={image || cardImage}
+      imageOverlay={imageOverlay}
+      imageAccessory={imageAccessory}
+      variantEffectSource={variant}
+      price={selectedPrimaryPrice > 0 ? formatPrice(selectedPrimaryPrice) : null}
+      tabs={modalTabs}
+      activeTab={activeTab}
+      onTabChange={setActiveTab}
+      onClose={onClose}
+    >
+      <div className="min-w-0 space-y-4">
 
-        <div className="flex flex-col sm:flex-row gap-4 sm:gap-6 p-4 sm:p-6">
-          <div className="flex-shrink-0">
-            <div className="flex sm:block items-start gap-4">
-              <div className={`w-28 sm:w-48 flex-shrink-0 rounded-xl overflow-hidden ${getCardVariantEffectClass(variant)}`}>
-                {cardImage ? (
-                  <img src={cardImage} alt={card.name} className="w-full shadow-2xl" />
-                ) : (
-                  <div className="w-full aspect-[2.5/3.5] bg-bg-card rounded-xl flex items-center justify-center text-text-muted text-sm">
-                    {t('common.noImage')}
-                  </div>
-                )}
+            {isForeignTemplate && (
+              <div className="rounded-xl border border-yellow/30 bg-yellow/10 p-4">
+                <p className="text-sm font-semibold text-text-primary">{t('cardSearch.sharedTemplate')}</p>
+                <p className="mt-1 text-xs text-text-secondary">{t('cardSearch.sharedTemplateHelp')}</p>
+                <button
+                  type="button"
+                  onClick={onCopyTemplate}
+                  disabled={copyTemplatePending}
+                  className="btn-primary mt-3"
+                >
+                  <Plus size={16} /> {copyTemplatePending ? t('common.saving') : t('cardSearch.copyToCollection')}
+                </button>
               </div>
+            )}
 
-              <div className="sm:hidden flex-1 min-w-0 pt-1">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="min-w-0">
-                    <h2 className="text-base font-bold text-text-primary break-words">{card.name}</h2>
-                    {setName && (
-                      <p className="text-xs text-text-secondary mt-0.5">
-                        {setDetailId ? (
-                          <button
-                            type="button"
-                            onClick={() => navigateFromModal(`/sets/${setDetailId}`)}
-                            className="font-medium hover:text-brand-red hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-red/50 rounded"
-                          >
-                            {setName}
-                          </button>
-                        ) : setName}
-                        {card.number ? ` · #${card.number}` : ''}
-                      </p>
-                    )}
-                    <FallbackBadges card={card} className="mt-1" />
-                    {card.rarity && (
-                      <p className={`text-xs mt-0.5 ${(RARITY_COLORS[card.rarity] || 'text-text-secondary')}`}>
-                        {card.rarity}
-                      </p>
-                    )}
-                  </div>
-                  <button onClick={onClose} className="text-text-muted hover:text-text-primary transition-colors flex-shrink-0 p-1">
-                    <X size={18} />
-                  </button>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex-1 min-w-0 space-y-4">
-            <div className="hidden sm:flex items-start justify-between gap-2">
-              <div className="min-w-0">
-                <h2 className="text-xl font-bold text-text-primary break-words">{card.name}</h2>
-                {setName && (
-                  <p className="text-sm text-text-secondary">
-                    {setDetailId ? (
-                      <button
-                        type="button"
-                        onClick={() => navigateFromModal(`/sets/${setDetailId}`)}
-                        className="font-medium hover:text-brand-red hover:underline underline-offset-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-red/50 rounded"
-                      >
-                        {setName}
-                      </button>
-                    ) : setName}
-                    {card.number ? ` · #${card.number}` : ''}
-                  </p>
-                )}
-                <FallbackBadges card={card} className="mt-1" />
-              </div>
-              <button onClick={onClose} className="text-text-muted hover:text-text-primary transition-colors flex-shrink-0">
-                <X size={20} />
-              </button>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3 text-sm">
+            {activeTab === 'overview' && <div className="grid grid-cols-2 gap-3 text-sm">
               {card.rarity && (
                 <div className="hidden sm:block">
                   <span className="text-text-muted">{t('card.rarity')}</span>
@@ -858,9 +835,9 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
                   </div>
                 </div>
               )}
-            </div>
+            </div>}
 
-            {selectedPriceBreakdown.length > 0 && (
+            {activeTab === 'prices' && selectedPriceBreakdown.length > 0 && (
               <div className="bg-bg-card rounded-xl p-3 space-y-3">
                 <div className="flex items-center justify-between gap-2 flex-wrap">
                   <p className="text-xs text-text-muted font-medium uppercase tracking-wide">
@@ -883,7 +860,7 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
               </div>
             )}
 
-            {!card.is_custom && marketLinks.length > 0 && (
+            {activeTab === 'prices' && !card.is_custom && marketLinks.length > 0 && (
               <div className="bg-bg-card rounded-xl p-3 space-y-2 border border-border">
                 <p className="text-xs text-text-muted font-medium uppercase tracking-wide">
                   {t('cardmarket.buy')}
@@ -910,7 +887,7 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
               </div>
             )}
 
-            {tcgPrices.length > 0 && (
+            {activeTab === 'prices' && tcgPrices.length > 0 && (
               <div className="bg-bg-card rounded-xl p-3 space-y-2">
                 <p className="text-xs text-text-muted font-medium uppercase tracking-wide">
                   TCGPlayer
@@ -926,7 +903,7 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
               </div>
             )}
 
-            {canEditCustomImage && (
+            {activeTab === 'overview' && canEditCustomImage && (
               <div className="bg-bg-card rounded-xl p-3 space-y-2 border border-border">
                 <div>
                   <label htmlFor={customImageInputId} className="text-xs text-text-muted font-medium uppercase tracking-wide block">
@@ -974,7 +951,7 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
 
 
             {/* Price History Chart */}
-            {safePriceHistory && safePriceHistory.length > 0 && (
+            {activeTab === 'prices' && safePriceHistory && safePriceHistory.length > 0 && (
               <div className="bg-bg-card rounded-xl p-3 space-y-2">
                 <p className="text-xs text-text-muted font-medium uppercase tracking-wide">
                   {t('prices.history')}
@@ -1042,20 +1019,27 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
               </div>
             )}
             <div className="space-y-3">
-              {ownedQuantity > 0 && (
+              {activeTab === 'owned' && ownedQuantity > 0 && (
                 <div className="rounded-xl border border-green/30 bg-green/10 p-3">
                   <p className="text-sm font-semibold text-green">✓ {t('cardSearch.alreadyOwned')} · {ownedQuantity}x</p>
                   {modalOwnedItems.length > 0 && (
-                    <div className="mt-2 flex flex-wrap gap-1">
+                    <div className="mt-3 space-y-2">
                       {modalOwnedItems.map(item => (
-                        <span key={item.id} className="text-[10px] px-2 py-1 rounded-full bg-bg-elevated text-text-secondary border border-border">
-                          {[item.variant || 'Normal', item.condition, `${item.quantity}x`].filter(Boolean).join(' · ')}
-                        </span>
+                        <OwnedVersionRow
+                          key={item.id}
+                          item={item}
+                          onQuantityChange={(row, nextQuantity) => quantityMutation.mutate({ item: row, quantity: nextQuantity })}
+                          onRemove={(row) => removeMutation.mutate(row)}
+                          isUpdating={quantityMutation.isPending}
+                          isRemoving={removeMutation.isPending}
+                          t={t}
+                        />
                       ))}
                     </div>
                   )}
                 </div>
               )}
+              {activeTab === 'add' && <>
               <div className="grid grid-cols-2 gap-3">
                 <div>
                   <label className="text-xs text-text-muted mb-1 block">{t('card.quantity')}</label>
@@ -1089,6 +1073,10 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
                 </div>
               )}
               <div>
+                <label className="text-xs text-text-muted mb-1.5 block">🌐 {t('lang.selectLabel')}</label>
+                <TcgdexLanguageSelect value={collectionLang} onChange={setCollectionLang} className="select w-full" />
+              </div>
+              <div>
                 <label className="text-xs text-text-muted mb-1 block">{t('card.purchasePrice')}</label>
                 <MoneyInput
                   placeholder={t('card.purchasePricePlaceholder')}
@@ -1097,18 +1085,14 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
                 />
               </div>
 
-              <div className="flex gap-2 pb-safe">
+              <div className="flex gap-2">
                 <button className="btn-primary flex-1" onClick={() => addMutation.mutate({
                   card_id: resolvedCardId, quantity, condition,
                   variant,
                   purchase_price: parseMoneyInputValue(purchasePrice, exchangeRate),
-                  lang: card.lang || 'en',
+                  lang: collectionLang,
                 })} disabled={addMutation.isPending || !exchangeRateReady}>
                   <Plus size={16} /> {addMutation.isPending ? t('card.adding') : t('card.addToCollection')}
-                </button>
-                <button className="btn-ghost" onClick={() => wishlistMutation.mutate({ card_id: card.id, quantity: Math.max(1, Math.min(99, quantity)) })}
-                  disabled={wishlistMutation.isPending}>
-                  <Heart size={16} />
                 </button>
                 {card.is_custom && onEdit && (
                   <button
@@ -1119,12 +1103,34 @@ export function CardModal({ card, onClose, onEdit, defaultLang = 'en', ownedItem
                   </button>
                 )}
               </div>
+              </>}
+              {activeTab === 'wishlist' && (
+                <div className="space-y-3 rounded-xl border border-border bg-bg-card p-4">
+                  <div>
+                    <label className="mb-1 block text-xs text-text-muted">{t('card.quantity')}</label>
+                    <input
+                      type="number"
+                      min="1"
+                      max="99"
+                      value={quantity}
+                      onChange={(e) => setQuantity(Math.max(1, Math.min(99, parseInt(e.target.value, 10) || 1)))}
+                      className="input"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-primary w-full"
+                    onClick={() => wishlistMutation.mutate({ card_id: card.id, quantity: Math.max(1, Math.min(99, quantity)) })}
+                    disabled={wishlistMutation.isPending}
+                  >
+                    <Heart size={16} />
+                    {wishlistMutation.isPending ? t('common.saving') : t('binderTypes.addToWishlist')}
+                  </button>
+                </div>
+              )}
             </div>
-          </div>
-        </div>
       </div>
-    </div>,
-    document.body
+    </UnifiedCardDialog>
   )
 }
 

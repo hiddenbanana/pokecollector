@@ -10,6 +10,8 @@ const api = axios.create({
 })
 
 api.interceptors.request.use((config) => {
+  if (config.skipAuthentication) return config
+
   const token = localStorage.getItem('token')
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
@@ -20,7 +22,7 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    if (error.response?.status === 401 && !error.config?.preserveSessionOnUnauthorized) {
       const token = localStorage.getItem('token')
       localStorage.removeItem('token')
       localStorage.removeItem('user')
@@ -41,8 +43,16 @@ export const login = (username, password) => {
   }).then(r => r.data)
 }
 
-export const getMe = () => api.get('/auth/me').then(r => r.data)
-export const getAuthMode = () => api.get('/auth/mode').then(r => r.data)
+export const getMe = ({ withoutToken = false, preserveSession = false } = {}) => api.get('/auth/me', {
+  skipAuthentication: withoutToken,
+  preserveSessionOnUnauthorized: preserveSession,
+}).then(r => r.data)
+export const getAuthMode = () => api.get('/auth/mode', {
+  // Mode discovery is public. A leftover token must not influence bootstrap
+  // or let a transient/invalid response destroy the stored session.
+  skipAuthentication: true,
+  preserveSessionOnUnauthorized: true,
+}).then(r => r.data)
 export const setAuthMode = (enabled) => api.put('/auth/mode', { enabled }).then(r => r.data)
 export const getUsers = () => api.get('/auth/users').then(r => r.data)
 export const createUser = (data) => api.post('/auth/users', data).then(r => r.data)
@@ -97,6 +107,7 @@ export const updateCustomCard = (cardId, data) => api.put(`/cards/custom/${cardI
 export const updateCardCustomImage = (cardId, data) => api.put(`/cards/${cardId}/custom-image`, data).then(r => r.data)
 export const deleteCustomCard = (cardId) => api.delete(`/cards/custom/${cardId}`)
 export const getCustomCards = () => api.get('/cards/custom')
+export const cloneCustomCard = (cardId) => api.post(`/cards/custom/${cardId}/clone`).then(r => r.data)
 
 // Card recognition via Gemini Vision
 export const recognizeCard = (imageFile) => {
@@ -106,6 +117,34 @@ export const recognizeCard = (imageFile) => {
     headers: { 'Content-Type': 'multipart/form-data' },
   }).then(r => r.data)
 }
+
+// Persistent background card-scan queue.
+export const enqueueScanJob = (files = [], individualPositions = []) => {
+  const formData = new FormData()
+  files.forEach(file => formData.append('files', file))
+  formData.append('individual_positions', JSON.stringify(individualPositions))
+  return api.post('/cards/recognize/jobs', formData, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  }).then(r => r.data)
+}
+export const getScanJobs = () => api.get('/cards/recognize/jobs').then(r => r.data)
+export const getScanJob = jobId => api.get(`/cards/recognize/jobs/${jobId}`).then(r => r.data)
+export const resolveScanJobItem = (jobId, itemId, cardId = null) =>
+  api.post(`/cards/recognize/jobs/${jobId}/items/${itemId}/resolve`, {
+    card_id: cardId,
+  }).then(r => r.data)
+export const retryScanJobItem = (jobId, itemId) =>
+  api.post(`/cards/recognize/jobs/${jobId}/items/${itemId}/retry`).then(r => r.data)
+export const deleteScanJob = jobId =>
+  api.delete(`/cards/recognize/jobs/${jobId}`).then(r => r.data)
+export const fetchScanJobItemImage = (jobId, itemId) =>
+  api.get(`/cards/recognize/jobs/${jobId}/items/${itemId}/image`, { responseType: 'blob' })
+    .then(r => URL.createObjectURL(r.data))
+// Raw Blob rather than an object URL — for handing the scanned photo off to
+// uploadCollectionItemPhoto when a match is confirmed, not for display.
+export const fetchScanJobItemImageBlob = (jobId, itemId) =>
+  api.get(`/cards/recognize/jobs/${jobId}/items/${itemId}/image`, { responseType: 'blob' })
+    .then(r => r.data)
 
 // Custom card migration
 export const getCustomMatches = () => api.get('/cards/custom/matches')
@@ -117,6 +156,35 @@ export const getCollection = (params) => api.get('/collection/', { params })
 export const getUserCollection = (userId, params = {}) => api.get(`/collection/user/${userId}`, { params }).then(r => r.data)
 export const searchCollection = (params) => api.get('/collection/', { params })
 export const addToCollection = (data) => api.post('/collection/', data)
+
+// The owner's own photo of a card the catalogue has no scan of. A blob rather
+// than an <img src>: unlike /api/images this endpoint is authenticated, because
+// the photo belongs to the collector and not to the shared card catalogue.
+// Returns the Blob — callers make and revoke their own object URLs, so the
+// bytes can be cached once and rendered in several places.
+export const fetchCollectionItemPhoto = (itemId) =>
+  api.get(`/collection/${itemId}/photo`, { responseType: 'blob' }).then(r => r.data)
+
+// For cards collected before the scanner kept photos, added by hand, or scanned
+// and resolved earlier — resolve discards the photo, so there is otherwise no
+// way to give those a picture. The backend strips EXIF and bounds the size.
+export const uploadCollectionItemPhoto = (itemId, file) => {
+  const form = new FormData()
+  form.append('file', file)
+  // The header is required, not decoration: this client defaults every request
+  // to application/json, so without the override the multipart body is sent
+  // under the wrong content type and the server rejects it as a missing field.
+  return api.post(`/collection/${itemId}/photo`, form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+  }).then(r => r.data)
+}
+
+export const deleteCollectionItemPhoto = (itemId) =>
+  api.delete(`/collection/${itemId}/photo`).then(r => r.data)
+
+export const deleteAllCollectionCardPhotos = () =>
+  api.delete('/settings/card-photos').then(r => r.data)
+
 export const bulkAddToCollection = (items) => api.post('/collection/bulk-add', { items }).then(r => r.data)
 export const importCollectionCsv = (file) => {
   const formData = new FormData()
@@ -153,7 +221,7 @@ export const updateBinder = (id, data) => api.put(`/binders/${id}`, data)
 export const deleteBinder = (id) => api.delete(`/binders/${id}`)
 export const getBinderCards = (id, params = {}) => api.get(`/binders/${id}/cards`, { params })
 export const addCardToBinder = (binderId, cardId, requiredQuantity = 1) => api.post(`/binders/${binderId}/cards`, null, { params: { card_id: cardId, required_quantity: requiredQuantity } })
-export const addCollectionItemToBinder = (binderId, collectionItemId) => api.post(`/binders/${binderId}/collection-items?collection_item_id=${collectionItemId}`)
+export const addCollectionItemToBinder = (binderId, collectionItemId, quantity = 1) => api.post(`/binders/${binderId}/collection-items`, null, { params: { collection_item_id: collectionItemId, quantity } })
 export const addOwnedSetToBinder = (binderId, setId) => api.post(`/binders/${binderId}/add-owned-set?set_id=${encodeURIComponent(setId)}`).then(r => r.data)
 export const addOwnedSetToAutoBinder = (setId) => api.post(`/binders/add-owned-set?set_id=${encodeURIComponent(setId)}`).then(r => r.data)
 export const updateBinderEntry = (binderId, binderCardId, data) => api.put(`/binders/${binderId}/entries/${binderCardId}`, data)
@@ -163,6 +231,8 @@ export const applyBinderPrintOptimization = (binderId, selectedBinderCardIds = n
 export const switchBinderEntryCard = (binderId, binderCardId, cardId, collectionItemId = null) => api.put(`/binders/${binderId}/entries/${binderCardId}/card`, { card_id: cardId, collection_item_id: collectionItemId }).then(r => r.data)
 export const addBinderEntryToWishlist = (binderId, binderCardId, quantity = null) => api.post(`/binders/${binderId}/entries/${binderCardId}/wishlist`, null, { params: quantity ? { quantity } : {} }).then(r => r.data)
 export const addBinderCardsToWishlist = (binderId) => api.post(`/binders/${binderId}/wishlist`).then(r => r.data)
+export const convertWishlistBinderToCollection = (binderId) => api.post(`/binders/${binderId}/convert-to-collection`).then(r => r.data)
+export const convertCollectionBinderToWishlist = (binderId) => api.post(`/binders/${binderId}/convert-to-wishlist`).then(r => r.data)
 export const removeCardFromBinder = (binderId, cardId) => api.delete(`/binders/${binderId}/cards/${cardId}`)
 export const removeBinderEntry = (binderId, binderCardId) => api.delete(`/binders/${binderId}/entries/${binderCardId}`)
 export const importBinderCsv = (binderId, file) => {
@@ -213,10 +283,13 @@ export const reschedulePriceSync = (intervalMinutes) => api.post('/sync/reschedu
 export const getProducts = (params = {}) => api.get('/products/', { params })
 export const getProductTypes = () => api.get('/products/types')
 export const createProduct = (data) => api.post('/products/', data)
+export const createProductBatch = (data) => api.post('/products/batch', data)
 export const updateProduct = (id, data) => api.put(`/products/${id}`, data)
+export const bulkUpdateProductLifecycle = (data) => api.put('/products/lifecycle/bulk', data)
 export const deleteProduct = (id) => api.delete(`/products/${id}`)
 export const getProductsSummary = (params = {}) => api.get('/products/summary', { params })
 export const linkProductCard = (productId, data) => api.post(`/products/${productId}/cards`, data).then(r => r.data)
+export const linkProductCards = (productId, data) => api.post(`/products/${productId}/cards/bulk`, data).then(r => r.data)
 export const unlinkProductCard = (productId, productCardId) => api.delete(`/products/${productId}/cards/${productCardId}`).then(r => r.data)
 export const sellProductCard = (productId, productCardId, data) => api.post(`/products/${productId}/cards/${productCardId}/sell`, data).then(r => r.data)
 export const addProductLedgerEntry = (productId, data) => api.post(`/products/${productId}/ledger`, data).then(r => r.data)
@@ -224,6 +297,7 @@ export const addProductLedgerEntry = (productId, data) => api.post(`/products/${
 export const getTrades = () => api.get('/trades/').then(r => r.data)
 export const getTrade = (id) => api.get(`/trades/${id}`).then(r => r.data)
 export const createTrade = (data, params = {}) => api.post('/trades/', data, { params }).then(r => r.data)
+export const updateTrade = (id, data, params = {}) => api.put(`/trades/${id}`, data, { params }).then(r => r.data)
 export const valueTrade = (data, params = {}) => api.post('/trades/value', data, { params }).then(r => r.data)
 
 // Export
@@ -297,6 +371,7 @@ export const saveSettings = (data) => api.put('/settings/', data)
 export const getSetting = (key) => api.get(`/settings/${key}`).then(r => r.data)
 export const setSetting = (key, value) => api.post(`/settings/${key}`, { value }).then(r => r.data)
 export const getTelegramStatus = () => api.get('/settings/telegram_status').then(r => r.data)
+export const deleteScanDiagnostics = () => api.delete('/settings/scan-diagnostics').then(r => r.data)
 
 export const downloadDebugLog = () => {
   const token = localStorage.getItem('token')

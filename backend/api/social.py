@@ -2,15 +2,17 @@ from collections import defaultdict
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from api.auth import get_current_user
+from api.cards import _card_to_dict
 from database import get_db
-from models import Card, CollectionItem, ProductLedgerEntry, ProductPurchase, Set, User, WishlistItem
+from models import Card, CollectionItem, ProductPurchase, Set, User, WishlistItem
 from services.card_values import effective_market_price, normalize_price_field
 from services.card_visibility import visible_card_filter
 from services.digital_sets import digital_sets_enabled
 from services.public_profile_feature import public_profiles_enabled
+from services.portfolio_valuation import calculate_portfolio_valuation
 
 router = APIRouter()
 
@@ -180,14 +182,21 @@ ACHIEVEMENTS = [
 
 
 def _card_payload(card: Card | None):
+    """Catalogue detail for a card shown on someone else's profile.
+
+    The card modal renders rarity, HP, artist, types and supertype, so a
+    summary of just a name and a thumbnail leaves its overview blank. The raw
+    custom_image_url stays behind: images resolve through the card-id proxy,
+    and it is a user-supplied URL on another user's card.
+    """
     if not card:
         return None
-    return {
-        "name": card.name,
-        "images_small": card.images_small,
-        "price_market": round(card.price_market or 0, 2),
-        "set_id": card.set_id,
-    }
+    payload = _card_to_dict(card)
+    custom_image_url = payload.pop("custom_image_url", None)
+    payload["has_custom_image_fallback"] = bool(
+        custom_image_url and not (card.images_small or card.images_large)
+    )
+    return payload
 
 
 def _load_user_stats(db: Session, user_ids: list[int] | None = None, price_field: str = "price_trend"):
@@ -215,6 +224,11 @@ def _load_user_stats(db: Session, user_ids: list[int] | None = None, price_field
         Card.id.label("card_db_id"),
         Card.name,
         Card.images_small,
+        Card.images_large,
+        Card.data_source_lang,
+        Card.price_source_lang,
+        Card.image_source_lang,
+        Card.custom_image_url,
         Card.price_market,
         Card.price_low,
         Card.price_trend,
@@ -233,7 +247,8 @@ def _load_user_stats(db: Session, user_ids: list[int] | None = None, price_field
     ).join(
         Card, CollectionItem.card_id == Card.id
     ).filter(
-        CollectionItem.user_id.in_(active_user_ids)
+        CollectionItem.user_id.in_(active_user_ids),
+        Card.is_custom == False,
     )
     if not digital_sets_enabled(db):
         collection_query = collection_query.filter(Card.is_digital == False)
@@ -246,7 +261,8 @@ def _load_user_stats(db: Session, user_ids: list[int] | None = None, price_field
             Card.lang,
             func.count(Card.id).label("card_count"),
         ).filter(
-            Card.set_id.isnot(None)
+            Card.set_id.isnot(None),
+            Card.is_custom == False,
         ).group_by(
             Card.set_id, Card.lang
         ).all()
@@ -258,7 +274,8 @@ def _load_user_stats(db: Session, user_ids: list[int] | None = None, price_field
     ).join(
         Card, WishlistItem.card_id == Card.id
     ).filter(
-        WishlistItem.user_id.in_(active_user_ids)
+        WishlistItem.user_id.in_(active_user_ids),
+        Card.is_custom == False,
     )
     if not digital_sets_enabled(db):
         wishlist_query = wishlist_query.filter(Card.is_digital == False)
@@ -287,26 +304,17 @@ def _load_user_stats(db: Session, user_ids: list[int] | None = None, price_field
         items_by_user[row.user_id].append(row)
 
     stats = {}
+    most_valuable_rows: dict[int, object] = {}
+
     for user in users:
         rows = items_by_user.get(user.id, [])
         total_cards = sum(row.quantity or 0 for row in rows)
         unique_card_ids = {row.card_id for row in rows}
-        total_value = sum(_get_price(row) * (row.quantity or 0) for row in rows)
-        total_invested = sum(
-            (row.purchase_price or 0) * (row.quantity or 0)
-            for row in rows
-            if row.purchase_price is not None
-        )
+        valuation = calculate_portfolio_valuation(db, user.id, price_field)
 
         most_valuable = None
         if rows:
-            most_valuable_row = max(rows, key=lambda row: _get_price(row))
-            most_valuable = {
-                "name": most_valuable_row.name,
-                "images_small": most_valuable_row.images_small,
-                "price_market": round(_get_price(most_valuable_row), 2),
-                "set_id": most_valuable_row.set_id,
-            }
+            most_valuable_rows[user.id] = max(rows, key=lambda row: _get_price(row))
 
         owned_by_set = defaultdict(set)
         owned_set_ids = set()
@@ -324,24 +332,10 @@ def _load_user_stats(db: Session, user_ids: list[int] | None = None, price_field
             if total_in_set > 0 and len(owned_cards) >= total_in_set:
                 sets_completed += 1
 
-        user_products = db.query(ProductPurchase).filter(
-            ProductPurchase.user_id == user.id
-        ).all()
-        unsold_products = [p for p in user_products if p.sold_price is None]
-        sold_products = [p for p in user_products if p.sold_price is not None]
-
-        products_cost = sum(p.purchase_price for p in unsold_products if p.purchase_price is not None)
-        products_sold_cost = sum(p.purchase_price for p in sold_products if p.purchase_price is not None)
-        products_sold_revenue = sum(p.sold_price for p in sold_products if p.sold_price is not None)
-        product_card_realized_gains = db.query(func.coalesce(func.sum(ProductLedgerEntry.amount), 0)).filter(
-            ProductLedgerEntry.user_id == user.id,
-            ProductLedgerEntry.entry_type.in_(["card_sale", "trade_out", "flat_gain"]),
-        ).scalar() or 0
-        products_realized_pnl = products_sold_revenue - products_sold_cost + product_card_realized_gains
-
-        total_cost = total_invested + products_cost
-        pnl = total_value - total_cost + products_realized_pnl
-        pnl_pct = ((total_value / total_cost) - 1) * 100 if total_cost > 0 else None
+        total_value = valuation.total_value
+        total_cost = valuation.active_cost_basis
+        pnl = valuation.total_pnl
+        pnl_pct = (pnl / valuation.performance_cost_basis) * 100 if valuation.performance_cost_basis > 0 else None
 
         stats[user.id] = {
             "user_id": user.id,
@@ -363,6 +357,31 @@ def _load_user_stats(db: Session, user_ids: list[int] | None = None, price_field
             "illustration_rare_flag": 1 if has_illustration_rare else 0,
             "public_handle": user.public_handle if sharing_enabled and user.is_profile_public else None,
         }
+
+    if most_valuable_rows:
+        card_ids = {row.card_db_id for row in most_valuable_rows.values()}
+        cards = {
+            card.id: card
+            for card in db.query(Card)
+            .options(joinedload(Card.set_ref))
+            .filter(Card.id.in_(card_ids))
+            .all()
+        }
+        for user_id, row in most_valuable_rows.items():
+            payload = _card_payload(cards.get(row.card_db_id))
+            if payload is None:
+                continue
+            # The row carries the variant-aware price and the language the copy
+            # was actually valued in, which the card alone cannot know.
+            payload.update({
+                "id": row.card_db_id,
+                "card_id": row.card_db_id,
+                "price_market": round(_get_price(row), 2),
+                "data_source_lang": row.data_source_lang,
+                "price_source_lang": row.price_source_lang,
+                "image_source_lang": row.image_source_lang,
+            })
+            stats[user_id]["most_valuable_card"] = payload
 
     return stats
 
@@ -407,10 +426,16 @@ def compare_users(
             CollectionItem.quantity,
             Card.name,
             Card.images_small,
+            Card.images_large,
+            Card.data_source_lang,
+            Card.price_source_lang,
+            Card.image_source_lang,
+            Card.custom_image_url,
         ).join(
             Card, CollectionItem.card_id == Card.id
         ).filter(
             CollectionItem.user_id == current_user.id,
+            Card.is_custom == False,
             visible_card_filter(db, current_user.id, "all"),
         ).all()
     }
@@ -421,10 +446,16 @@ def compare_users(
             CollectionItem.quantity,
             Card.name,
             Card.images_small,
+            Card.images_large,
+            Card.data_source_lang,
+            Card.price_source_lang,
+            Card.image_source_lang,
+            Card.custom_image_url,
         ).join(
             Card, CollectionItem.card_id == Card.id
         ).filter(
             CollectionItem.user_id == user_id,
+            Card.is_custom == False,
             visible_card_filter(db, user_id, "all"),
         ).all()
     }
@@ -433,6 +464,7 @@ def compare_users(
         row.card_id
         for row in db.query(WishlistItem.card_id).join(Card, Card.id == WishlistItem.card_id).filter(
             WishlistItem.user_id == current_user.id,
+            Card.is_custom == False,
             visible_card_filter(db, current_user.id, "all"),
         ).all()
     }
@@ -440,6 +472,7 @@ def compare_users(
         row.card_id
         for row in db.query(WishlistItem.card_id).join(Card, Card.id == WishlistItem.card_id).filter(
             WishlistItem.user_id == user_id,
+            Card.is_custom == False,
             visible_card_filter(db, user_id, "all"),
         ).all()
     }
@@ -466,6 +499,12 @@ def compare_users(
                 "card_id": card_id,
                 "card_name": row.name,
                 "images_small": row.images_small,
+                "data_source_lang": row.data_source_lang,
+                "price_source_lang": row.price_source_lang,
+                "image_source_lang": row.image_source_lang,
+                "has_custom_image_fallback": bool(
+                    row.custom_image_url and not (row.images_small or row.images_large)
+                ),
                 "owner_username": owner_stats["username"],
                 "wants_username": wants_stats["username"],
             })

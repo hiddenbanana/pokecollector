@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { Plus, Trash2, Edit2, BookOpen, Star, Package, Check, X, Library, Heart, Globe, Lock, Copy } from 'lucide-react'
 import { getBinders, createBinder, updateBinder, deleteBinder, getWishlist, getProfile } from '../api/client'
 import { useSettings } from '../contexts/SettingsContext'
+import { useConfirmDialog } from '../contexts/ConfirmDialogContext'
 import TabNav from '../components/TabNav'
 import AvatarPicker from '../components/AvatarPicker'
 import toast from 'react-hot-toast'
@@ -19,6 +20,7 @@ const FORMAT_OPTIONS = ['Standard', 'Expanded', 'Unlimited', 'Casual']
 
 function BinderForm({ initial = {}, onSubmit, onCancel, loading }) {
   const { t } = useSettings()
+  const isEditing = Boolean(initial.id)
   const [name, setName] = useState(initial.name || '')
   const [desc, setDesc] = useState(initial.description || '')
   const [color, setColor] = useState(initial.color || '#EF1515')
@@ -34,7 +36,7 @@ function BinderForm({ initial = {}, onSubmit, onCancel, loading }) {
       <input type="text" placeholder={t('binders.description')} value={desc}
         onChange={(e) => setDesc(e.target.value)} className="input" />
 
-      <div>
+      {!isEditing && <div>
         <label className="text-xs text-text-muted mb-2 block">{t('binderTypes.typeLabel')}</label>
         <div className="flex gap-2">
           <button type="button" onClick={() => setBinderType('collection')}
@@ -57,7 +59,7 @@ function BinderForm({ initial = {}, onSubmit, onCancel, loading }) {
         <p className="text-xs text-text-muted mt-1.5">
           {binderType === 'collection' ? t('binderTypes.collectionDesc') : t('binderTypes.wishlistDesc')}
         </p>
-      </div>
+      </div>}
 
       <div>
         <label className="text-xs text-text-muted mb-2 block">{t('binderTypes.format')}</label>
@@ -112,7 +114,14 @@ function BinderForm({ initial = {}, onSubmit, onCancel, loading }) {
         </div>
       </div>
       <div className="flex gap-2">
-        <button onClick={() => onSubmit({ name, description: desc, color, binder_type: binderType, format: format || null, icon_pokemon_id: iconPokemonId })}
+        <button onClick={() => onSubmit({
+          name,
+          description: desc,
+          color,
+          ...(!isEditing && { binder_type: binderType }),
+          format: format || null,
+          icon_pokemon_id: iconPokemonId,
+        })}
           disabled={!name || loading} className="btn-primary flex-1">
           <Check size={14} /> {loading ? t('common.saving') : t('common.save')}
         </button>
@@ -134,6 +143,7 @@ function BinderForm({ initial = {}, onSubmit, onCancel, loading }) {
 export default function Binders() {
   const navigate = useNavigate()
   const { t } = useSettings()
+  const confirmDialog = useConfirmDialog()
   const queryClient = useQueryClient()
   const [creating, setCreating] = useState(false)
   const [editingId, setEditingId] = useState(null)
@@ -347,10 +357,17 @@ export default function Binders() {
                         className="text-text-muted hover:text-text-primary bg-bg/80 rounded p-1 transition-colors">
                         <Edit2 size={12} />
                       </button>
-                      <button onClick={(e) => {
+                      <button onClick={async (e) => {
                         e.stopPropagation()
-                        if (confirm(`${t('binders.deleteConfirm')} "${binder.name}"?`)) deleteMutation.mutate(binder.id)
-                      }} className="text-text-muted hover:text-brand-red bg-bg/80 rounded p-1 transition-colors">
+                        const confirmed = await confirmDialog({
+                          title: t('common.delete'),
+                          message: t('binders.deleteConfirm').replace('{name}', binder.name),
+                          confirmLabel: t('common.delete'),
+                          destructive: true,
+                        })
+                        if (confirmed) deleteMutation.mutate(binder.id)
+                      }} className="text-text-muted hover:text-brand-red bg-bg/80 rounded p-1 transition-colors"
+                        aria-label={`${t('common.delete')}: ${binder.name}`}>
                         <Trash2 size={12} />
                       </button>
                     </div>
