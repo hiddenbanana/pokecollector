@@ -18,9 +18,9 @@ Be kind. Be clear. Assume good intent. Keep feedback constructive.
 - 👤 **Creator:** [Gilles Romer](https://romerg.de/)
 - ✉️ **Contact:** [info@romerg.de](mailto:info@romerg.de)
 
-![Version](https://img.shields.io/badge/version-v1.38.6-e3000b?style=flat-square) ![Dark Theme](https://img.shields.io/badge/theme-dark-1a1a2e?style=flat-square) ![TCGdex](https://img.shields.io/badge/card%20data-TCGdex-e3000b?style=flat-square) ![Docker](https://img.shields.io/badge/deploy-Docker-2496ed?style=flat-square) ![FastAPI](https://img.shields.io/badge/backend-FastAPI-009688?style=flat-square) ![React](https://img.shields.io/badge/frontend-React%2018-61dafb?style=flat-square) [![Support animal rescue](https://img.shields.io/badge/support-animal%20rescue-e3000b?style=flat-square)](https://pokecollector.romerg.de/#support)
+![Version](https://img.shields.io/badge/version-v1.41.0-e3000b?style=flat-square) ![Dark Theme](https://img.shields.io/badge/theme-dark-1a1a2e?style=flat-square) ![TCGdex](https://img.shields.io/badge/card%20data-TCGdex-e3000b?style=flat-square) ![Docker](https://img.shields.io/badge/deploy-Docker-2496ed?style=flat-square) ![FastAPI](https://img.shields.io/badge/backend-FastAPI-009688?style=flat-square) ![React](https://img.shields.io/badge/frontend-React%2018-61dafb?style=flat-square) [![Support animal rescue](https://img.shields.io/badge/support-animal%20rescue-e3000b?style=flat-square)](https://pokecollector.romerg.de/#support)
 
-**Current version:** `v1.38.6` · Releases are tracked on the [GitHub Releases page](https://github.com/Git-Romer/pokecollector/releases).
+**Current version:** `v1.41.0` · Releases are tracked on the [GitHub Releases page](https://github.com/Git-Romer/pokecollector/releases).
 
 ![WebApp Preview](preview-homescreen.png)
 
@@ -60,9 +60,9 @@ Be kind. Be clear. Assume good intent. Keep feedback constructive.
 - Search the locally cached card database by name, set, type, rarity, HP, artist, and more
 - Short-code search like `PFL 001`
 - Multi-select search results and bulk-add matching cards to the collection
-- Unified persistent scanner with Gemini-powered individual and composite batch recognition
+- Unified persistent scanner with individual and composite batch recognition, via Gemini or any OpenAI-compatible vision endpoint
 - Persistent, restart-safe scan queue with a review inbox, 14-day expiry, and automatic retries that do not consume recognition attempts for rate limits
-- Shared per-key Gemini quota handling distinguishes daily quotas from short-term limits, honors provider retry delays, and blocks concurrent requests using the same key
+- Shared provider quota handling honors reset metadata and prevents queued scans from repeatedly hitting a blocked key or local endpoint; Gemini keeps its existing daily-quota classification and pacing
 - Deterministic matching ranks local number, printed total, set code, regulation mark, artist, and HP before optional visual verification
 - Conservative local pHash matching can resolve exceptionally clear candidates without a second Gemini request and safely abstains on ambiguous photos
 - Native camera and gallery capture with an optional positioning guide; queued photos are sanitized and deleted after confirmation or dismissal
@@ -86,7 +86,7 @@ Be kind. Be clear. Assume good intent. Keep feedback constructive.
 ### 👤 Single-User & Multi-User
 - Single-user mode: no login required, auto-auth as admin
 - Multi-user mode: JWT login, admin/trainer roles, separate user data
-- Per-user settings for language, currency, Telegram keys, and Gemini key
+- Per-user settings for language, currency, Telegram keys, and scanner provider keys
 - Force password change support on first login
 - Profile avatar and profile name editing
 - Cascade deletion of user-owned data
@@ -171,6 +171,9 @@ TELEGRAM_CHAT_ID=your_chat_id
 TCGDEX_SYNC_LANGUAGES=en,de
 PUBLIC_MODE=false
 CORS_ORIGINS=https://yourdomain.com
+# Host ports, if 8000 or 3000 are already taken on this host
+BACKEND_PORT=8000
+FRONTEND_PORT=3000
 ```
 
 ### 2. Start
@@ -182,10 +185,10 @@ docker compose up -d
 
 ### 3. Open
 
-| Service | URL |
-|---------|-----|
-| App | http://localhost:3000 |
-| API docs | http://localhost:8000/docs |
+| Service | Default URL | Host port variable |
+|---------|-------------|--------------------|
+| App | http://localhost:3000 | `FRONTEND_PORT` |
+| API docs | http://localhost:8000/docs | `BACKEND_PORT` |
 
 ### 4. First Sync
 
@@ -204,6 +207,8 @@ docker compose exec backend python -m scripts.cache_pokedex_images
 ```
 
 See [National Pokédex documentation](docs/POKEDEX.md) for the data model, routes, cache behavior, and Cardmarket links.
+
+For scanner keys, hosted OpenAI, Ollama, and other compatible vision servers, see the [scanner provider setup guide](docs/scanner-providers.md).
 
 ### 5. Login
 
@@ -285,6 +290,13 @@ If you are already locked out of multi-user mode, set `USER_MODE=single` in the 
 | `ADMIN_PASSWORD` | Password for the bootstrap admin account | Random, optionally logged |
 | `GEMINI_API_KEY` | Initial Gemini key for the admin user; other users configure their own key in Settings | *(empty)* |
 | `GEMINI_MODEL` | Gemini model used by the card scanner. Change this if Google retires the default model for new API keys. | `gemini-flash-latest` |
+| `OPENAI_SCANNER_ENABLED` | Exposes the OpenAI-compatible provider in Scanner Settings. It stays hidden until deliberately enabled by an administrator. | `false` |
+| `OPENAI_PROVIDER_LABEL` | Friendly name shown in Scanner Settings, for example `Local Ollama`. | `OpenAI` for the hosted API; `OpenAI-compatible` for a custom endpoint |
+| `OPENAI_BASE_URL` | OpenAI-compatible endpoint for the card scanner. Point it at a local server such as Ollama, llama.cpp or LM Studio (for example `http://host.docker.internal:11434/v1` when the model runs on the Docker host, or `http://127.0.0.1:11434/v1` for a non-container install). Deliberately an administrator setting: a user-supplied backend URL would let any account direct the server at an arbitrary host. On Linux, the model service must listen on an address reachable from Docker (for example `0.0.0.0:11434`, restricted with the host firewall); listening only on `127.0.0.1` is not reachable through `host.docker.internal`. | `https://api.openai.com/v1` |
+| `OPENAI_MODEL` | Installation-default OpenAI-compatible vision model. | `gpt-5.6-luna` |
+| `OPENAI_ALLOWED_MODELS` | Comma-separated administrator allowlist shown as a guarded dropdown. The installation default is always included. | `OPENAI_MODEL` only |
+| `OPENAI_API_KEY_REQUIRED` | Explicitly require or omit a per-user key. If unset, hosted OpenAI requires a key and custom endpoints do not. | *(automatic)* |
+| `GEMINI_ALLOWED_MODELS` | Comma-separated administrator allowlist shown as a guarded dropdown. | `GEMINI_MODEL` only |
 | `SCAN_TRACE_DIR` | Enables consent-controlled scanner diagnostics when set to a writable container path. With the standard compose volume, use `/app/data/scan-traces`. Each user must still opt in separately in Settings. | *(empty / disabled)* |
 | `SCAN_TRACE_STORAGE_DIR` | Stable cleanup path for previously stored scanner diagnostics. Standard Docker Compose sets this to `/app/data/scan-traces`; custom deployments should keep it pointed at the storage location even when `SCAN_TRACE_DIR` is unset. | `/app/data/scan-traces` with Docker Compose |
 | `TELEGRAM_BOT_TOKEN` | Initial Telegram bot token for the admin user | *(empty)* |
@@ -300,6 +312,11 @@ If you are already locked out of multi-user mode, set `USER_MODE=single` in the 
 | `PRE_UPGRADE_BACKUP_ENABLED` | Create an automatic SQL backup before startup migrations when an existing install starts on a new app version | `true` |
 | `PRE_UPGRADE_BACKUP_REQUIRED` | Stop startup if the automatic pre-upgrade backup fails. Set to `false` only if you have another verified backup process. | `true` |
 | `PRE_UPGRADE_BACKUP_KEEP` | Number of automatic pre-upgrade backups to retain in `/app/backups`; minimum `1` | `10` |
+| `BACKEND_PORT` | Host port the backend is published on. Change it if another stack on the same host already uses `8000`. The container port is unaffected. | `8000` |
+| `FRONTEND_PORT` | Host port the frontend is published on. Change it if another stack on the same host already uses `3000`. The container port is unaffected. | `3000` |
+
+The scanner provider variables are explained with copy-paste examples, user instructions, compatibility requirements, privacy notes, and troubleshooting in [docs/scanner-providers.md](docs/scanner-providers.md).
+Administrators can also test an administrator-only custom model in Scanner Settings. A model that passes the multi-image capability check uses automatic visual verification. If it can inspect one image but cannot compare multiple images, an administrator may explicitly acknowledge and save a limited mode with visual verification disabled; the scanner displays a persistent warning while that mode is active.
 
 Supported `TCGDEX_SYNC_LANGUAGES` codes: `en`, `fr`, `es`, `es-mx`, `it`, `pt`, `pt-br`, `pt-pt`, `de`, `nl`, `pl`, `ru`, `ja`, `ko`, `zh-tw`, `id`, `th`, `zh-cn`. The env value `all` expands to the full supported language list during first bootstrap.
 
@@ -310,7 +327,7 @@ Scanner diagnostics require both server and user consent:
 1. The administrator sets `SCAN_TRACE_DIR=/app/data/scan-traces` and restarts the backend.
 2. A user enables **Settings → AI / Card Scanner → Share scanner diagnostics**. The toggle is off by default for every user.
 
-Only that user's subsequent scan attempts are stored. Each trace contains the sanitized card photo, generic Gemini prompt and raw text response, parsed fields and token usage, TCGdex searches, ranked candidates, pHash/visual decisions, and errors. API keys and authentication credentials are never recorded.
+Only that user's subsequent scan attempts are stored. Each trace contains the sanitized card photo, the generic prompt and raw text response from whichever provider ran the scan, parsed fields and token usage, TCGdex searches, ranked candidates, pHash/visual decisions, and errors. API keys and authentication credentials are never recorded.
 
 Turning the toggle off stops future collection but deliberately retains existing diagnostics. There is no automatic expiry: files remain until the user presses the adjacent **Delete data** button or the account is deleted. Both actions remove only that user's stored trace JSON and photos. The stable `SCAN_TRACE_STORAGE_DIR` cleanup path keeps deletion available even while new collection is disabled. Files are created with private `0700` directory and `0600` file permissions and are not part of SQL backups.
 
@@ -382,7 +399,7 @@ The old nested `pokemon-tcg-collection/` layout is no longer used.
 | Backend | Python 3.11, FastAPI, SQLAlchemy, APScheduler, Pydantic |
 | Database | PostgreSQL 18 |
 | Card Data | [TCGdex](https://tcgdex.dev/) |
-| AI Scanner | Google Gemini, configurable via `GEMINI_MODEL` |
+| AI Scanner | Google Gemini (default) or an administrator-enabled OpenAI-compatible vision endpoint, including local Ollama, llama.cpp and LM Studio. Users only choose from approved providers and models; prompts and the scanner workflow stay provider-neutral. |
 | Deploy | Docker + Docker Compose |
 
 ---
@@ -396,10 +413,12 @@ PokéCollector is self-hosted, but it can call these external sources depending 
 | TCGdex | `api.tcgdex.net`, `assets.tcgdex.net` | Set/card catalogue data, images, prices, localized card metadata, Pokédex `dexId`, and Cardmarket product metadata | Initial sync, manual/admin sync, search fallbacks, metadata backfills, and card image display |
 | PokeAPI sprites | `raw.githubusercontent.com/PokeAPI/sprites` | Profile/avatar GIFs, achievement badges, binder icons, National Pokédex sprites, and official artwork cache | Browser image display, Pokédex image cache misses, and `scripts.cache_pokedex_images` |
 | Google Gemini | `generativelanguage.googleapis.com` | AI card scanner recognition | Only when scanner recognition is used and `GEMINI_API_KEY` is configured |
+| OpenAI-compatible endpoint | `OPENAI_BASE_URL`, by default `api.openai.com` | AI card scanner recognition | Only after an administrator enables the provider and a user selects it. Card photos are sent to the configured endpoint, which may be a server on your own network. |
 | Telegram Bot API | `api.telegram.org` | Telegram notifications and alerts | Only when Telegram settings are configured and an alert/notification is sent |
 | Frankfurter | `api.frankfurter.dev` | Currency exchange rates | Currency conversion and Telegram price formatting when non-EUR values are needed |
-| GitHub | `api.github.com`, `raw.githubusercontent.com`, `avatars.githubusercontent.com`, `github.com` | Community contributor/supporter data, GitHub avatars, project links, and release/source links | Settings community section and linked project metadata |
-| Betterplace | `www.betterplace.org`, `api.betterplace.org` | Direct animal-rescue donation campaign and public opt-in supporter names | Browser opens the campaign; a scheduled GitHub Action reads the dedicated campaign's public donation feed |
+| PokéCollector supporter registry | `pokecollector.romerg.de` | Strictly limited public supporter names, profile links, crowns, and aggregated support details | The self-hosted backend fetches the public registry when the Settings Community view is opened; there is no recurring polling |
+| GitHub | `api.github.com`, `raw.githubusercontent.com`, `avatars.githubusercontent.com`, `github.com` | Community contributor data, historic rescue-donation data, GitHub avatars, project links, and release/source links | Settings community section and linked project metadata |
+| Betterplace | `www.betterplace.org` | Direct animal-rescue donation campaign | Browser opens the outbound campaign link only; self-hosted instances do not call the Betterplace API |
 | Cardmarket | `www.cardmarket.com` | Product/search links for cards | Browser opens outbound links only; PokéCollector does not call a Cardmarket API |
 
 Build and dependency installation also contact package/distribution registries such as npm and the PostgreSQL apt repository when Docker images are built.
@@ -537,11 +556,9 @@ https://pokecollector.romerg.de/#support
 
 Betterplace processes the donation and forwards it to the selected animal rescue project. PokéCollector never receives the funds.
 
-To appear in the public supporter list, donate non-anonymously and begin the public Betterplace message with `POKECOLLECTOR: Your desired name`. Only the requested public name is copied to this repository. If the automatic import misses a donation, the website's support section includes a no-login manual review form. Published names can be corrected or removed by contacting [info@romerg.de](mailto:info@romerg.de).
+To appear in the public supporter list, donate non-anonymously and begin the public Betterplace message with `POKECOLLECTOR: Your desired name`. The website's support section also includes a no-login manual review form. Published names can be corrected or removed by contacting [info@romerg.de](mailto:info@romerg.de).
 
-Repository maintenance remains reviewable: the scheduled sync validates Betterplace's public feed and opens or updates a dedicated pull request containing only the `SUPPORTERS.csv` change. It never pushes supporter data directly to protected `main`.
-
-Manually reviewed supporters can still be added directly to `SUPPORTERS.csv`; leave `source` blank (or use another non-Betterplace source). The sync manages only rows whose source is `betterplace:57435`, preserves every manual row, and lets a manual row take precedence when the same public name also appears on Betterplace.
+Approved supporter information is held in a private registry on the PokéCollector website server. It publishes only the versioned public projection at `https://pokecollector.romerg.de/api/v1/supporters`; pending entries, provider identifiers, suppression records, private request data, databases, and backups are never exposed. Each self-hosted PokéCollector backend validates that projection before returning it to its own browser. It keeps no persistent supporter cache and shows a temporary unavailable state instead of stale or GitHub-hosted data whenever the registry cannot be validated.
 
 <!-- rescue-donation-total:start -->
 **Historic animal-rescue donations forwarded before Betterplace:** €0.00

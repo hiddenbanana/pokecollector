@@ -370,6 +370,9 @@ export const getSettings = () => api.get('/settings/')
 export const saveSettings = (data) => api.put('/settings/', data)
 export const getSetting = (key) => api.get(`/settings/${key}`).then(r => r.data)
 export const setSetting = (key, value) => api.post(`/settings/${key}`, { value }).then(r => r.data)
+export const getScannerConfiguration = () => api.get('/settings/scanner').then(r => r.data)
+export const updateScannerConfiguration = (data) => api.put('/settings/scanner', data).then(r => r.data)
+export const testScannerConfiguration = (data) => api.post('/settings/scanner/test', data).then(r => r.data)
 export const getTelegramStatus = () => api.get('/settings/telegram_status').then(r => r.data)
 export const deleteScanDiagnostics = () => api.delete('/settings/scan-diagnostics').then(r => r.data)
 
@@ -393,7 +396,7 @@ export const downloadDebugLog = () => {
 
 // GitHub / Community
 export const getContributors = () => api.get('/github/contributors').then(r => r.data)
-export const getSupporters = () => api.get('/github/supporters').then(r => r.data)
+export const getSupporters = () => api.get('/community/supporters').then(r => r.data)
 export const getRescueDonations = () => api.get('/github/rescue-donations').then(r => r.data)
 
 // Social

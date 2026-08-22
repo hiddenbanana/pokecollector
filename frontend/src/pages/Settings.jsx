@@ -18,6 +18,7 @@ import { useSettings } from '../contexts/SettingsContext'
 import { useConfirmDialog } from '../contexts/ConfirmDialogContext'
 import Modal from '../components/ui/Modal'
 import AvatarPicker from '../components/AvatarPicker'
+import ScannerSettingsCard from '../components/ScannerSettingsCard'
 import { formatDistanceToNow } from 'date-fns'
 import toast from 'react-hot-toast'
 import { TCGDEX_LANGUAGES, normalizeTcgdexLanguageCsv, tcgdexLanguageLabel } from '../utils/tcgdexLanguages'
@@ -189,16 +190,46 @@ const SUPPORTER_CROWN_COLORS = {
   bronze: '#fb923c',
 }
 
-function formatSupporterAmount(amount, currency = 'EUR') {
-  const numericAmount = Number(amount || 0)
+function formatSupporterAmount(amountCents, currency = 'EUR') {
+  const cents = typeof amountCents === 'bigint' ? amountCents : BigInt(amountCents || 0)
   const safeCurrency = currency || 'EUR'
-  const formattedAmount = Number.isFinite(numericAmount) ? numericAmount.toFixed(2) : '0.00'
+  const formattedAmount = `${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
   const symbol = currencySymbolFor(safeCurrency)
   if (symbol) return `${symbol}${formattedAmount}`
   return `${formattedAmount} ${safeCurrency}`
 }
 
+export function summarizeSupporters(supporters = []) {
+  const amountTotals = new Map()
+  let donationCount = 0n
+  let hasMixedCurrency = false
+
+  for (const supporter of supporters) {
+    if (!supporter.support) continue
+    const support = supporter.support
+    donationCount += BigInt(support.donation_count)
+    if (support.currency === 'MIXED') {
+      hasMixedCurrency = true
+      continue
+    }
+    amountTotals.set(
+      support.currency,
+      (amountTotals.get(support.currency) || 0n) + BigInt(support.total_amount_cents),
+    )
+  }
+
+  return {
+    supporterCount: supporters.length,
+    donationCount,
+    amountTotals: [...amountTotals.entries()]
+      .sort(([leftCurrency], [rightCurrency]) => leftCurrency.localeCompare(rightCurrency))
+      .map(([currency, amountCents]) => ({ currency, amountCents })),
+    hasMixedCurrency,
+  }
+}
+
 function SupporterCard({ supporter, t }) {
+  const support = supporter.support
   const content = (
     <div className="flex items-center gap-3 px-3 py-2 rounded-xl bg-bg-elevated border border-border text-left transition-colors hover:border-brand-red/50">
       {supporter.crown && (
@@ -212,13 +243,13 @@ function SupporterCard({ supporter, t }) {
       )}
       <div className="min-w-0">
         <p className="text-xs font-semibold text-text-primary truncate">{supporter.name}</p>
-        {supporter.show_amount && (
+        {support && (
           <p className="text-[11px] text-text-secondary">
-            {formatSupporterAmount(supporter.total_amount, supporter.currency)} · {supporter.donation_count || 0} {supporter.donation_count === 1 ? t('settings.supporterDonation') : t('settings.supporterDonations')}
+            {formatSupporterAmount(support.total_amount_cents, support.currency)} · {support.donation_count} {support.donation_count === 1 ? t('settings.supporterDonation') : t('settings.supporterDonations')}
           </p>
         )}
-        {supporter.latest_supported_at && (
-          <p className="text-[10px] text-text-muted">{t('settings.latestSupport')}: {supporter.latest_supported_at}</p>
+        {support?.latest_supported_on && (
+          <p className="text-[10px] text-text-muted">{t('settings.latestSupport')}: {support.latest_supported_on}</p>
         )}
       </div>
     </div>
@@ -235,18 +266,22 @@ function SupporterCard({ supporter, t }) {
   return <div className="min-w-[180px] flex-1 max-w-xs">{content}</div>
 }
 
-function SupportersSection({ t }) {
-  const { data: supporters = [], isLoading } = useQuery({
-    queryKey: ['supporters'],
-    queryFn: () => getSupporters(),
-    staleTime: 60 * 60 * 1000,
-  })
-
+export function SupportersPanel({ supporters = [], isLoading = false, unavailable = false, t }) {
   if (isLoading) {
     return (
       <SettingsCard>
         <div className="p-4 flex justify-center">
           <div className="skeleton h-8 w-48 rounded" />
+        </div>
+      </SettingsCard>
+    )
+  }
+
+  if (unavailable) {
+    return (
+      <SettingsCard>
+        <div className="p-4 text-center">
+          <p className="text-sm text-text-muted">{t('settings.supportersUnavailable')}</p>
         </div>
       </SettingsCard>
     )
@@ -262,9 +297,27 @@ function SupportersSection({ t }) {
     )
   }
 
+  const summary = summarizeSupporters(supporters)
+  const supporterLabel = summary.supporterCount === 1 ? t('settings.supporter') : t('settings.supporterPlural')
+  const donationLabel = summary.donationCount === 1n ? t('settings.supporterDonation') : t('settings.supporterDonations')
+
   return (
     <SettingsCard>
       <div className="p-4">
+        <div className="mb-4 pb-4 border-b border-border flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-xs text-text-secondary">
+          <span><strong className="text-text-primary">{summary.supporterCount}</strong> {supporterLabel}</span>
+          <span><strong className="text-text-primary">{summary.donationCount.toString()}</strong> {donationLabel}</span>
+          {summary.amountTotals.length > 0 && (
+            <span>
+              <strong className="text-text-primary">
+                {summary.amountTotals
+                  .map(({ currency, amountCents }) => formatSupporterAmount(amountCents, currency))
+                  .join(' + ')}
+              </strong>{' '}{t('settings.totalSupport')}
+            </span>
+          )}
+          {summary.hasMixedCurrency && <span>{t('settings.mixedCurrencySupport')}</span>}
+        </div>
         <div className="flex flex-wrap gap-3 justify-center">
           {supporters.map((supporter, index) => (
             <SupporterCard key={`${supporter.name}-${supporter.url || index}`} supporter={supporter} t={t} />
@@ -273,6 +326,45 @@ function SupportersSection({ t }) {
       </div>
     </SettingsCard>
   )
+}
+
+export function supporterQueryOptions(queryFn = getSupporters) {
+  return {
+    queryKey: ['supporters'],
+    queryFn,
+    enabled: false,
+    retry: false,
+    staleTime: 0,
+    gcTime: Infinity,
+    refetchInterval: false,
+    refetchIntervalInBackground: false,
+    refetchOnMount: false,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+    networkMode: 'always',
+  }
+}
+
+function SupportersSection({ t }) {
+  // Reuse one entry request across React StrictMode's effect replay, but not across real remounts.
+  const entryRequestRef = useRef(null)
+  const [entryPending, setEntryPending] = useState(true)
+  const { data: supporters = [], refetch, isFetching, isError, isRefetchError } = useQuery(supporterQueryOptions())
+
+  useEffect(() => {
+    let active = true
+    const entryRequest = entryRequestRef.current || refetch()
+    entryRequestRef.current = entryRequest
+    const finishEntry = () => {
+      if (active) setEntryPending(false)
+    }
+    void entryRequest.then(finishEntry, finishEntry)
+    return () => {
+      active = false
+    }
+  }, [refetch])
+
+  return <SupportersPanel supporters={supporters} isLoading={entryPending || isFetching} unavailable={isError || isRefetchError} t={t} />
 }
 
 
@@ -296,8 +388,6 @@ export default function Settings() {
   const { theme, setTheme, themes } = useTheme()
   const [activeTab, setActiveTab] = useState('general')
 
-  const [geminiKey, setGeminiKey] = useState('')
-  const [geminiDirty, setGeminiDirty] = useState(false)
   const [globalGeminiKey, setGlobalGeminiKey] = useState('')
   const [globalGeminiDirty, setGlobalGeminiDirty] = useState(false)
   const [backupOptions, setBackupOptions] = useState(['full'])
@@ -355,11 +445,6 @@ export default function Settings() {
   const { data: alertThresholdData } = useQuery({
     queryKey: ['setting', 'price_alert_threshold'],
     queryFn: () => getSetting('price_alert_threshold').catch(() => ({ value: '10' })),
-  })
-
-  const { data: geminiKeyData } = useQuery({
-    queryKey: ['setting', 'gemini_api_key'],
-    queryFn: () => getSetting('gemini_api_key').catch(() => ({ value: '' })),
   })
 
   const { data: globalGeminiKeyData } = useQuery({
@@ -438,9 +523,8 @@ export default function Settings() {
   }, [alertThresholdData])
 
   useEffect(() => {
-    if (geminiKeyData?.value !== undefined && !geminiDirty) setGeminiKey(geminiKeyData.value)
     if (globalGeminiKeyData?.value !== undefined && !globalGeminiDirty) setGlobalGeminiKey(globalGeminiKeyData.value)
-  }, [geminiKeyData, globalGeminiKeyData])
+  }, [globalGeminiKeyData])
 
   useEffect(() => {
     setDebugModeEnabled(settings.debug_mode === 'true')
@@ -1096,35 +1180,8 @@ export default function Settings() {
           {/* ── 6. KI / KARTEN-SCANNER ── */}
           <section className="space-y-1">
             <SectionHeader title={t('settings.sectionAI')} />
+            <ScannerSettingsCard t={t} />
             <SettingsCard>
-              <SettingsRow label={t('settings.geminiApiKey')} description={t('settings.geminiApiKeyDesc')}>
-                <div className="flex items-center gap-2 w-full mt-2">
-                  <input
-                    type={geminiDirty ? "text" : "password"}
-                    value={geminiKey}
-                    onChange={e => { setGeminiKey(e.target.value); setGeminiDirty(true) }}
-                    placeholder="AIza..."
-                    className="input flex-1 text-xs font-mono"
-                    style={{ minWidth: 0 }}
-                  />
-                  {geminiKey && !geminiDirty && (
-                    <span className="text-xs text-green flex-shrink-0">✅</span>
-                  )}
-                  {geminiDirty && (
-                    <button
-                      onClick={async () => {
-                        await saveSetting('gemini_api_key', geminiKey)
-                        setGeminiDirty(false)
-                        queryClient.invalidateQueries({ queryKey: ['setting', 'gemini_api_key'] })
-                        toast.success(t('settings.apiKeySaved'))
-                      }}
-                      className="btn-primary-sm flex-shrink-0"
-                    >
-                      {t('common.save')}
-                    </button>
-                  )}
-                </div>
-              </SettingsRow>
               {user?.role === 'admin' && (
                 <SettingsRow label={t('settings.globalGeminiApiKey')} description={t('settings.globalGeminiApiKeyDesc')}>
                   <div className="flex items-center gap-2 w-full mt-2">
