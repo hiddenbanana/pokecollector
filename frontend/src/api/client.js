@@ -1,5 +1,9 @@
 import axios from 'axios'
 import { isPublicSharePath } from '../utils/publicRoutes'
+import {
+  scannerRecognitionRequestTimeoutMs,
+  scannerTestRequestTimeoutMs,
+} from '../utils/scannerTimeout'
 
 const api = axios.create({
   baseURL: '/api',
@@ -110,11 +114,12 @@ export const getCustomCards = () => api.get('/cards/custom')
 export const cloneCustomCard = (cardId) => api.post(`/cards/custom/${cardId}/clone`).then(r => r.data)
 
 // Card recognition via Gemini Vision
-export const recognizeCard = (imageFile) => {
+export const recognizeCard = (imageFile, requestTimeoutSeconds) => {
   const formData = new FormData()
   formData.append('file', imageFile)
   return api.post('/cards/recognize', formData, {
     headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: scannerRecognitionRequestTimeoutMs(requestTimeoutSeconds),
   }).then(r => r.data)
 }
 
@@ -133,6 +138,9 @@ export const resolveScanJobItem = (jobId, itemId, cardId = null) =>
   api.post(`/cards/recognize/jobs/${jobId}/items/${itemId}/resolve`, {
     card_id: cardId,
   }).then(r => r.data)
+export const resolveAndAddScanJobItem = (jobId, itemId, data) =>
+  api.post(`/cards/recognize/jobs/${jobId}/items/${itemId}/resolve-and-add`, data)
+    .then(r => r.data)
 export const retryScanJobItem = (jobId, itemId) =>
   api.post(`/cards/recognize/jobs/${jobId}/items/${itemId}/retry`).then(r => r.data)
 export const deleteScanJob = jobId =>
@@ -145,6 +153,12 @@ export const fetchScanJobItemImage = (jobId, itemId) =>
 export const fetchScanJobItemImageBlob = (jobId, itemId) =>
   api.get(`/cards/recognize/jobs/${jobId}/items/${itemId}/image`, { responseType: 'blob' })
     .then(r => r.data)
+// Candidate artwork is served from our own cache and, like the photo above,
+// needs the bearer token — an <img src> cannot carry one — so this is fetched
+// as a blob rather than pointed at directly.
+export const fetchScanCandidateImage = (jobId, itemId, index) =>
+  api.get(`/cards/recognize/jobs/${jobId}/items/${itemId}/candidates/${index}/image`, { responseType: 'blob' })
+    .then(r => URL.createObjectURL(r.data))
 
 // Custom card migration
 export const getCustomMatches = () => api.get('/cards/custom/matches')
@@ -157,9 +171,9 @@ export const getUserCollection = (userId, params = {}) => api.get(`/collection/u
 export const searchCollection = (params) => api.get('/collection/', { params })
 export const addToCollection = (data) => api.post('/collection/', data)
 
-// The owner's own photo of a card the catalogue has no scan of. A blob rather
-// than an <img src>: unlike /api/images this endpoint is authenticated, because
-// the photo belongs to the collector and not to the shared card catalogue.
+// The owner's own photo of a collected card. A blob rather than an <img src>:
+// unlike /api/images this endpoint is authenticated, because the photo belongs
+// to the collector and not to the shared card catalogue.
 // Returns the Blob — callers make and revoke their own object URLs, so the
 // bytes can be cached once and rendered in several places.
 export const fetchCollectionItemPhoto = (itemId) =>
@@ -196,6 +210,25 @@ export const importCollectionCsv = (file) => {
 export const updateCollectionItem = (id, data) => api.put(`/collection/${id}`, data)
 export const removeFromCollection = (id) => api.delete(`/collection/${id}`)
 export const getCollectionStats = (params = {}) => api.get('/collection/stats/summary', { params })
+export const getPrintingDetailTags = () => api.get('/collection/printing-detail-tags').then(r => r.data)
+export const createPrintingDetailTag = (name) => api.post('/collection/printing-detail-tags', { name }).then(r => r.data)
+export const updatePrintingDetailTag = (id, name) => api.put(`/collection/printing-detail-tags/${id}`, { name }).then(r => r.data)
+export const deletePrintingDetailTag = (id, confirm = false) => api.delete(`/collection/printing-detail-tags/${id}`, { params: { confirm } }).then(r => r.data)
+
+// Decks
+export const getDecks = () => api.get('/decks/')
+export const getDeck = (id) => api.get(`/decks/${id}`)
+export const createDeck = (data) => api.post('/decks/', data)
+export const duplicateDeck = (id) => api.post(`/decks/${id}/duplicate`)
+export const convertDeckToReal = (id) => api.post(`/decks/${id}/convert-to-real`)
+export const convertDeckToPlanned = (id) => api.post(`/decks/${id}/convert-to-planned`)
+export const compareDecks = (params) => api.get('/decks/compare', { params })
+export const updateDeck = (id, data) => api.patch(`/decks/${id}`, data)
+export const deleteDeck = (id) => api.delete(`/decks/${id}`)
+export const addDeckEntry = (deckId, data) => api.post(`/decks/${deckId}/entries`, data)
+export const updateDeckEntry = (deckId, entryId, data) => api.patch(`/decks/${deckId}/entries/${entryId}`, data)
+export const deleteDeckEntry = (deckId, entryId) => api.delete(`/decks/${deckId}/entries/${entryId}`)
+export const getDeckProbability = (deckId, params = {}) => api.get(`/decks/${deckId}/probability`, { params })
 
 // Sets
 export const getSets = (params) => api.get('/sets/', { params })
@@ -372,7 +405,9 @@ export const getSetting = (key) => api.get(`/settings/${key}`).then(r => r.data)
 export const setSetting = (key, value) => api.post(`/settings/${key}`, { value }).then(r => r.data)
 export const getScannerConfiguration = () => api.get('/settings/scanner').then(r => r.data)
 export const updateScannerConfiguration = (data) => api.put('/settings/scanner', data).then(r => r.data)
-export const testScannerConfiguration = (data) => api.post('/settings/scanner/test', data).then(r => r.data)
+export const testScannerConfiguration = (data) => api.post('/settings/scanner/test', data, {
+  timeout: scannerTestRequestTimeoutMs(data?.request_timeout_seconds),
+}).then(r => r.data)
 export const getTelegramStatus = () => api.get('/settings/telegram_status').then(r => r.data)
 export const deleteScanDiagnostics = () => api.delete('/settings/scan-diagnostics').then(r => r.data)
 

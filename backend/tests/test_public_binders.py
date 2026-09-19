@@ -29,6 +29,7 @@ class PublicBindersModelTests(unittest.TestCase):
         self.assertIsNone(user.public_handle)
         self.assertFalse(user.is_profile_public)
         self.assertFalse(user.public_show_values)
+        self.assertEqual(user.wishlist_visibility, "private")
         self.assertFalse(binder.is_public)
 
 
@@ -83,7 +84,7 @@ class HandleValidationTests(unittest.TestCase):
 
 try:
     from services import public_profile as pp
-    from models import BinderCard, Card, Set
+    from models import BinderCard, Card, PrintingDetailTag, Set
     PP_DEPS = True
 except ModuleNotFoundError:
     PP_DEPS = False
@@ -196,6 +197,12 @@ class SerializationTests(unittest.TestCase):
         # Link the binder card to a collection item carrying a variant.
         item = CollectionItem(card_id="sv1-1_en", user_id=1, quantity=2,
                               variant="Reverse Holo", condition="NM")
+        item.printing_detail_tags = [PrintingDetailTag(
+            user_id=1,
+            name="Poké Ball Holo",
+            normalized_name="poke ball holo",
+            normalized_key="6f90b59791feb602c69b4ae49387f5878a65a9297448fd21d7d867f47f7bbfb9",
+        )]
         db.add(item)
         db.commit()
         bc = db.query(BinderCard).filter(BinderCard.binder_id == binder.id).first()
@@ -203,6 +210,7 @@ class SerializationTests(unittest.TestCase):
         db.commit()
         detail = pp.serialize_binder_detail(db, binder, show_values=False)
         self.assertEqual(detail["cards"][0]["variant"], "Reverse Holo")
+        self.assertEqual(detail["cards"][0]["printing_details"], ["Poké Ball Holo"])
         self.assertEqual(detail["cards"][0]["lang"], "en")
 
     def test_serialized_card_variant_defaults_none_without_collection_item(self):
@@ -297,6 +305,8 @@ class PublicApiTests(unittest.TestCase):
             "trainer_name": "ash",
             "avatar_id": None,
             "binder_count": 1,
+            "deck_count": 0,
+            "wishlist_is_public": False,
         }])
 
     def test_directory_excludes_public_wishlist_binders(self):
@@ -464,6 +474,21 @@ class ProfileControlTests(unittest.TestCase):
         self.assertIsNone(result["public_handle_error"])
         self.assertTrue(result["is_profile_public"])
         self.assertTrue(result["public_show_values"])
+        self.assertEqual(result["wishlist_visibility"], "private")
+
+    def test_wishlist_visibility_is_explicit_and_validated(self):
+        from pydantic import ValidationError
+
+        db = self._db()
+        u = self._user(db)
+        result = update_profile(
+            ProfileUpdate(wishlist_visibility="trade_matches"),
+            db=db,
+            current_user=u,
+        )
+        self.assertEqual(result["wishlist_visibility"], "trade_matches")
+        with self.assertRaises(ValidationError):
+            ProfileUpdate(wishlist_visibility="everyone")
 
     def test_get_profile_explains_invalid_trainer_name(self):
         db = self._db()

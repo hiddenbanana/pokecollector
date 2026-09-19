@@ -27,8 +27,15 @@ import {
 } from '../utils/productCardPicker'
 import { invalidateCardState, invalidateTcgdexFilterLanguages } from '../utils/queryInvalidation'
 import { buildProductDisplayRows, summarizeProductBatch } from '../utils/productBatches'
+import { useDynamicFilterUrlState } from '../hooks/useDynamicFilterUrlState'
+import PrintingDetailBadges from '../components/PrintingDetailBadges'
 
 const PRODUCT_TYPES = ['Booster Pack', 'Booster Box', 'Elite Trainer Box', 'Tin', 'Bundle', 'Collection Box', 'Blister', 'Other']
+const PRODUCT_FILTER_DEFINITIONS = {
+  filterType: { param: 'type', default: '' },
+  filterDateFrom: { param: 'date_from', default: '' },
+  filterDateTo: { param: 'date_to', default: '' },
+}
 
 function ProductForm({ initial = {}, onSubmit, onCancel, loading }) {
   const { t, formatPrice, exchangeRate, exchangeRateReady } = useSettings()
@@ -434,6 +441,7 @@ function ProductCardPicker({ isOpen, onClose, product, candidates, formatPrice, 
                   <p className="truncate text-xs text-text-muted">
                     {card.set_ref?.name || card.set_id || '-'} #{card.number || '?'} · {item.variant || 'Normal'} · {item.condition || 'NM'} · {item.lang || 'en'}
                   </p>
+                  <PrintingDetailBadges details={item.printing_details} limit={2} className="mt-1" />
                   <p className="mt-1 text-xs text-text-secondary">
                     {t('products.availableCopies').replace('{count}', available)}
                     {item.purchase_price != null ? ` · ${t('products.paidPerCard').replace('{price}', formatPrice(item.purchase_price))}` : ''}
@@ -618,6 +626,7 @@ function ProductLedgerPanel({
                     <p className="text-xs text-text-muted">
                       {entry.card?.set_ref?.name || entry.card?.set_id || '-'} #{entry.card?.number || '?'} · {entry.variant} · {entry.condition} · {entry.lang}
                     </p>
+                    <PrintingDetailBadges details={entry.printing_details} limit={2} className="mt-1" />
                     <p className="text-xs text-text-secondary mt-1">
                       {t('products.active')}: {entry.active_quantity} · {t('common.sold')}: {entry.sold_quantity} · {t('products.live')}: {formatPrice(entry.live_value || 0)} · {t('products.realized')}: {formatPrice(entry.realized_gains || 0)}
                     </p>
@@ -642,9 +651,10 @@ function ProductLedgerPanel({
                 {(entry.ledger_entries || []).length > 0 && (
                   <div className="pt-2 border-t border-border/70 space-y-1">
                     {(entry.ledger_entries || []).map(ledger => (
-                      <p key={ledger.id} className="text-xs text-text-muted flex items-center gap-1">
+                      <div key={ledger.id} className="flex flex-wrap items-center gap-1 text-xs text-text-muted">
                         <History size={12} /> {ledger.event_date}: {ledger.quantity} × {ledger.entry_type === 'trade_out' ? `${t('products.tradeOut')} - ${ledger.card_name || entry.card?.name || entry.card_id}` : (entry.card?.name || entry.card_id)} · {formatPrice(ledger.amount)}{ledger.notes ? ` · ${ledger.notes}` : ''}
-                      </p>
+                        <PrintingDetailBadges details={ledger.printing_details} limit={2} />
+                      </div>
                     ))}
                   </div>
                 )}
@@ -748,11 +758,14 @@ export default function Products() {
   const [period, setPeriod] = useState('total')
   const [sortBy, setSortBy] = useState('purchase_date')
   const [sortOrder, setSortOrder] = useState('desc')
-  const [filterType, setFilterType] = useState('')
-  const [filterDateFrom, setFilterDateFrom] = useState('')
-  const [filterDateTo, setFilterDateTo] = useState('')
   const [filterPnl, setFilterPnl] = useState('all')
   const [showFilters, setShowFilters] = useState(false)
+  const {
+    filters,
+    updateFilter,
+    clearFilters,
+  } = useDynamicFilterUrlState(PRODUCT_FILTER_DEFINITIONS)
+  const { filterType, filterDateFrom, filterDateTo } = filters
   const queryClient = useQueryClient()
   const { data: products = [], isLoading } = useQuery({
     queryKey: ['products', pricePrimaryField],
@@ -905,8 +918,6 @@ export default function Products() {
     })
   }
 
-  const resetFilters = () => { setFilterType(''); setFilterDateFrom(''); setFilterDateTo(''); setFilterPnl('all') }
-
   const monthlyChartData = summary?.monthly?.map(m => ({
     month: m.month, invested: m.invested, current: m.current, pnl: m.pnl,
   })) || []
@@ -1039,22 +1050,16 @@ export default function Products() {
                 <option value="product_name">{t('products.sortName')}</option>
                 <option value="pnl">{t('products.sortPnl')}</option>
               </select>
-              <button onClick={() => setSortOrder(o => o === 'asc' ? 'desc' : 'asc')} className="btn-ghost py-1.5 px-2">
+              <button onClick={() => setSortOrder(o => o === 'asc' ? 'desc' : 'asc')} aria-label={sortOrder === 'asc' ? t('common.sortDescending') : t('common.sortAscending')} className="btn-ghost py-1.5 px-2">
                 {sortOrder === 'asc' ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
               </button>
             </div>
 
-            <button onClick={() => setShowFilters(f => !f)}
+            <button onClick={() => setShowFilters(current => !current)}
               className={`btn-ghost text-sm py-1.5 ${showFilters || hasActiveFilters ? 'border-brand-red/30 text-brand-red' : ''}`}>
               <Filter size={14} /> {t('common.filter')}
               {hasActiveFilters && <span className="ml-1 bg-brand-red text-white text-xs rounded-full w-4 h-4 flex items-center justify-center leading-none">!</span>}
             </button>
-
-            {hasActiveFilters && (
-              <button onClick={resetFilters} className="btn-ghost text-sm py-1.5">
-                <X size={14} /> {t('common.clear')}
-              </button>
-            )}
 
             <div className="flex items-center gap-1 ml-auto">
               {[
@@ -1079,22 +1084,27 @@ export default function Products() {
           {showFilters && (
             <div className="pt-3 border-t border-border grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>
-                <label className="text-xs text-text-muted mb-1 block">{t('products.filterType')}</label>
-                <select className="select text-sm py-1.5" value={filterType} onChange={(e) => setFilterType(e.target.value)}>
+                <label htmlFor="products-filter-type" className="text-xs text-text-muted mb-1 block">{t('products.filterType')}</label>
+                <select id="products-filter-type" className="select text-sm py-1.5" value={filterType} onChange={(e) => updateFilter('filterType', e.target.value)}>
                   <option value="">{t('products.allTypes')}</option>
                   {PRODUCT_TYPES.map(tp => <option key={tp} value={tp}>{tp}</option>)}
                 </select>
               </div>
               <div>
-                <label className="text-xs text-text-muted mb-1 block">{t('products.filterDateFrom')}</label>
-                <input type="date" value={filterDateFrom} onChange={(e) => setFilterDateFrom(e.target.value)} className="input text-sm py-1.5" />
+                <label htmlFor="products-filter-date-from" className="text-xs text-text-muted mb-1 block">{t('products.filterDateFrom')}</label>
+                <input id="products-filter-date-from" type="date" value={filterDateFrom} onChange={(e) => updateFilter('filterDateFrom', e.target.value)} className="input text-sm py-1.5" />
               </div>
               <div>
-                <label className="text-xs text-text-muted mb-1 block">{t('products.filterDateTo')}</label>
-                <input type="date" value={filterDateTo} onChange={(e) => setFilterDateTo(e.target.value)} className="input text-sm py-1.5" />
+                <label htmlFor="products-filter-date-to" className="text-xs text-text-muted mb-1 block">{t('products.filterDateTo')}</label>
+                <input id="products-filter-date-to" type="date" value={filterDateTo} onChange={(e) => updateFilter('filterDateTo', e.target.value)} className="input text-sm py-1.5" />
               </div>
               <div className="flex items-end">
                 <span className="text-xs text-text-muted">{filteredAndSorted.length} / {products.length} {t('products.items')}</span>
+              </div>
+              <div className="col-span-2 sm:col-span-4 flex justify-start border-t border-border pt-3">
+                <button type="button" className="btn-ghost" onClick={clearFilters}>
+                  <X size={14} /> {t('common.clear')}
+                </button>
               </div>
             </div>
           )}

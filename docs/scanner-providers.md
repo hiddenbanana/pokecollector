@@ -16,7 +16,8 @@ A **base URL** is the address PokéCollector sends scanner requests to. PokéCol
 2. Choose a provider if the administrator enabled more than one.
 3. Choose a model if the administrator approved more than one.
 4. If an API key is requested, use the **Get a key** link and paste the key. Keys are stored but are never displayed again.
-5. Select **Test and save**. PokéCollector sends two tiny real images in one request to confirm multi-image input. Runtime visual verification may compare the source photo with several candidate references, so this is a small capability probe rather than an exact copy of a card scan. The complete configuration is saved atomically only after the test succeeds. Hosted providers may charge a very small amount for this request.
+5. If a local model needs more than 30 seconds to answer, expand **Advanced request settings** and choose an **AI response timeout** of 60, 120, or 180 seconds. This is a maximum per AI response, not an added delay: fast responses still finish immediately. The choice is stored separately for each provider. Longer values also delay failure reporting when a provider is unavailable.
+6. Select **Test and save**. PokéCollector sends two tiny real images in one request to confirm multi-image input. Runtime visual verification may compare the source photo with several candidate references, so this is a small capability probe rather than an exact copy of a card scan. The complete configuration is saved atomically only after the test succeeds. Hosted providers may charge a very small amount for this request.
 
 If the two-image comparison fails but a follow-up one-image test succeeds, an administrator is shown an unchecked acknowledgment. Accepting it saves that administrator's provider/model selection in limited mode with visual verification disabled. It does not enable limited mode for other user accounts. This is never selected silently. A warning remains visible in Scanner Settings and in the card scanner so users know to review similar card matches carefully.
 
@@ -34,8 +35,13 @@ The status at the top explains what is still needed:
 Put the chosen variables in the project `.env` file, then recreate the backend:
 
 ```bash
-docker compose up -d --build backend
+docker compose up -d backend
 ```
+
+That command recreates the backend when its environment changed and keeps the
+published GHCR image. Contributors running source-built images should instead
+keep both Compose files in the command, as documented in
+[`CONTRIBUTING.md`](../CONTRIBUTING.md).
 
 Open Scanner Settings as an administrator afterward. The **Server setup details** section shows enabled providers, the sanitized destination, approved models, and whether each user needs a key. It never displays API keys.
 

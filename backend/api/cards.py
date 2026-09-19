@@ -1,12 +1,12 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
-from sqlalchemy import func, cast, Integer, String, or_
+from sqlalchemy import and_, func, cast, Integer, String, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.postgresql import JSONB
 from typing import Optional, List
 from api.auth import get_current_user
 from database import get_db
-from models import Binder, BinderCard, Card, Set, PriceHistory, CustomCardMatch, CollectionItem, WishlistItem, User, ImageCache, ProductCard, ProductLedgerEntry, TradeItem
+from models import Binder, BinderCard, Card, Set, PriceHistory, CustomCardMatch, CollectionCardPhoto, CollectionItem, WishlistItem, User, ImageCache, ProductCard, ProductLedgerEntry, TradeItem
 from schemas import CardBase, CardWithSet, PriceHistoryResponse, CardCustomCreate, CustomCardUpdate, CardCustomImageUpdate
 from services import pokemon_api
 from services.card_fallbacks import (
@@ -31,9 +31,11 @@ from services.card_visibility import (
 from services.digital_sets import digital_sets_enabled
 from services.display_language import get_tcgdex_display_language
 from services.image_url_security import validate_public_https_image_url
-from services.card_numbers import card_number_matches
+from services.pokedex import card_pokedex_entry_ids
+from services.pokedex_forms import get_entry as get_pokedex_entry
+from services.card_numbers import card_number_filter
 from services.tcgdex_languages import english_fallback_languages, has_lang_suffix, is_supported_tcgdex_language, normalize_tcgdex_language
-from services.text_search import accent_insensitive_contains
+from services.text_search import accent_insensitive_contains, json_array_text_matches, normalize_search_term
 from services.card_state import card_state_summaries
 import datetime
 import re
@@ -41,8 +43,9 @@ from uuid import uuid4
 
 router = APIRouter()
 
-# Pattern: one or more letters, whitespace, one or more digits (e.g. "MEP 022", "SSP 136", "sv08 032")
-_CODE_NUMBER_RE = re.compile(r'^([A-Za-z]+\d*)\s+(\d+)$')
+# Pattern: an alphanumeric set code beginning with a letter, then a numeric card
+# number (e.g. "MEP 022", "sv08 032", "M2a 228").
+_CODE_NUMBER_RE = re.compile(r'^([A-Za-z][A-Za-z0-9]*)\s+(\d+)$')
 
 
 def _card_to_dict(card: Card, current_user_id: int | None = None) -> dict:
@@ -85,6 +88,7 @@ def _card_to_dict(card: Card, current_user_id: int | None = None) -> dict:
         "weaknesses": getattr(card, "weaknesses", None),
         "resistances": getattr(card, "resistances", None),
         "dex_ids": getattr(card, "dex_ids", None),
+        "pokedex_entry_ids": getattr(card, "pokedex_entry_ids", None),
         "cardmarket_products": getattr(card, "cardmarket_products", None),
         "retreat": getattr(card, "retreat", None),
         "playable_fingerprint": getattr(card, "playable_fingerprint", None),
@@ -157,6 +161,7 @@ def _with_collection_summary(db: Session, current_user: User, card_dicts: List[d
                 "quantity": item.quantity,
                 "condition": item.condition,
                 "variant": item.variant,
+                "printing_details": [tag.name for tag in item.printing_detail_tags],
                 "lang": item.lang,
                 "purchase_price": item.purchase_price,
             }
@@ -189,6 +194,7 @@ def _search_by_code_number(
     page_size: int,
     lang: str = "all",
     background_tasks: BackgroundTasks | None = None,
+    rule_text: str | None = None,
 ) -> dict:
     """Search for a card by set abbreviation/id + card number (localId).
     Returns cards for ALL languages unless lang is specified.
@@ -246,17 +252,29 @@ def _search_by_code_number(
     # Collect unique TCGdex set IDs
     tcg_set_ids = list({s.tcg_set_id or s.id for s in set_objs})
 
-    def query_matching_cards() -> list[Card]:
+    normalized_rule_text = normalize_search_term(rule_text)
+
+    def query_matching_cards(*, apply_rule_text: bool = True) -> list[Card]:
         filters = [
             Card.set_id.in_(tcg_set_ids),
             visible_card_filter(db, current_user.id, lang),
+            card_number_filter(Card.number, card_number),
         ]
-        candidates = db.query(Card).filter(*filters).order_by(Card.id.asc()).all()
-        return [card for card in candidates if card_number_matches(card.number, card_number)]
+        query = db.query(Card).filter(*filters)
+        if apply_rule_text and normalized_rule_text:
+            query = query.filter(or_(
+                accent_insensitive_contains(db, Card.card_effect, normalized_rule_text),
+                json_array_text_matches(db, Card.attacks, ("name", "effect"), normalized_rule_text),
+                json_array_text_matches(db, Card.abilities, ("name", "effect"), normalized_rule_text),
+            ))
+        return query.order_by(Card.id.asc()).all()
 
     # 2. Look for cards in DB matching any of those set IDs and the given number.
     # Numeric card numbers are compared without leading zeros so 44 and 044 match.
-    cards = query_matching_cards()
+    # Check whether the exact card is already local without applying the
+    # optional text predicate. A local card that simply does not match the
+    # rule text must not trigger an unnecessary live whole-set refresh.
+    cards = query_matching_cards(apply_rule_text=False)
 
     # 3. Card not in DB — fetch from TCGdex and cache. If the requested
     # language has only set metadata but no cards yet, create target-language
@@ -295,6 +313,9 @@ def _search_by_code_number(
                     except Exception:
                         db.rollback()
 
+        cards = query_matching_cards(apply_rule_text=False)
+
+    if cards and normalized_rule_text:
         cards = query_matching_cards()
 
     if not cards:
@@ -555,16 +576,20 @@ def clone_custom_card(
 
 @router.get("/search")
 def search_cards(
+    q: Optional[str] = None,
     name: Optional[str] = None,
+    number: Optional[str] = None,
     set_id: Optional[str] = None,
     type_filter: Optional[str] = Query(None, alias="type"),
     category: Optional[str] = None,
     subtype: Optional[str] = None,
     rarity: Optional[str] = None,
     artist: Optional[str] = None,
+    rule_text: Optional[str] = None,
     hp_min: Optional[int] = None,
     hp_max: Optional[int] = None,
     dex_id: Optional[int] = Query(None, ge=1, le=1025),
+    pokedex_entry_id: Optional[str] = Query(None, pattern=r"^[1-9]\d{0,3}(?::[a-z]+(?:-[xyz])?)?$"),
     sort_by: Optional[str] = None,
     sort_order: Optional[str] = "asc",
     page: int = 1,
@@ -578,15 +603,18 @@ def search_cards(
 
     Special patterns supported:
     - "MEP 022" or "sv08 032" → set abbreviation/id + card number search
+    - q is the preferred free-text parameter; name remains a compatible alias
+    - number uses the same leading-zero and alphanumeric matching as exact lookup
     - lang: supported TCGdex language code or "all" for all languages
     """
     requested_lang = normalize_tcgdex_language(lang or get_tcgdex_display_language(db, current_user.id))
     search_lang = requested_lang if is_supported_tcgdex_language(requested_lang) else "all"
+    search_term = normalize_search_term(q) or normalize_search_term(name)
 
     try:
         # ── Code + number pattern: "MEP 022", "SSP 136", "sv08 032" ──────────
-        if name:
-            m = _CODE_NUMBER_RE.match(name.strip())
+        if search_term:
+            m = _CODE_NUMBER_RE.match(search_term)
             if m:
                 set_code = m.group(1)
                 card_number = m.group(2)
@@ -599,13 +627,14 @@ def search_cards(
                     page_size,
                     lang=search_lang,
                     background_tasks=background_tasks,
+                    rule_text=rule_text,
                 )
 
         # ── Pure DB search ────────────────────────────────────────────────────
         query = db.query(Card).filter(Card.is_custom == False, visible_card_filter(db, current_user.id, search_lang))
 
-        if name:
-            query = query.filter(accent_insensitive_contains(db, Card.name, name))
+        if search_term:
+            query = query.filter(accent_insensitive_contains(db, Card.name, search_term))
 
         if set_id:
             # set_id may be composite DB key (sv1_en) or original tcg id (sv1)
@@ -619,6 +648,10 @@ def search_cards(
                 query = query.filter(False)
             else:
                 query = query.filter(Card.set_id == set_id)
+
+        normalized_number = normalize_search_term(number)
+        if normalized_number:
+            query = query.filter(card_number_filter(Card.number, normalized_number))
 
         if type_filter:
             query = query.filter(accent_insensitive_contains(db, cast(Card.types, String), type_filter))
@@ -641,6 +674,14 @@ def search_cards(
         if artist:
             query = query.filter(accent_insensitive_contains(db, Card.artist, artist))
 
+        rule_text = normalize_search_term(rule_text)
+        if rule_text:
+            query = query.filter(or_(
+                accent_insensitive_contains(db, Card.card_effect, rule_text),
+                json_array_text_matches(db, Card.attacks, ("name", "effect"), rule_text),
+                json_array_text_matches(db, Card.abilities, ("name", "effect"), rule_text),
+            ))
+
         if hp_min is not None:
             query = query.filter(cast(Card.hp, Integer) >= hp_min)
 
@@ -649,6 +690,25 @@ def search_cards(
 
         if isinstance(dex_id, int):
             query = query.filter(Card.dex_ids.op("@>")(cast([dex_id], JSONB)))
+
+        exact_pokedex_entry_id = None
+        if isinstance(pokedex_entry_id, str) and pokedex_entry_id:
+            pokedex_entry = get_pokedex_entry(pokedex_entry_id)
+            if not pokedex_entry:
+                query = query.filter(False)
+            else:
+                exact_pokedex_entry_id = pokedex_entry["entry_id"]
+                if db.bind and db.bind.dialect.name == "postgresql":
+                    stored_match = Card.pokedex_entry_ids.op("@>")(cast([exact_pokedex_entry_id], JSONB))
+                    fallback_match = and_(
+                        Card.pokedex_entry_ids.is_(None),
+                        Card.dex_ids.op("@>")(cast([int(pokedex_entry["dex_id"])], JSONB)),
+                    )
+                    query = query.filter(or_(stored_match, fallback_match))
+                # SQLite is used by tests and small local tools. Its JSON type
+                # can persist Python None as JSON ``null`` rather than SQL
+                # NULL, so let the shared classifier post-filter the visible
+                # rows instead of relying on dialect-specific JSON matching.
 
         if sort_by == "name":
             col = Card.name
@@ -668,8 +728,23 @@ def search_cards(
         else:
             query = query.order_by(col.asc())
 
-        total_count = query.count()
-        cards = query.offset((page - 1) * page_size).limit(page_size).all()
+        if exact_pokedex_entry_id:
+            matching_cards = [
+                card for card in query.all()
+                if exact_pokedex_entry_id in card_pokedex_entry_ids(
+                    name=card.name,
+                    dex_ids=card.dex_ids,
+                    stored_entry_ids=card.pokedex_entry_ids,
+                    supertype=card.supertype,
+                    tcg_card_id=card.tcg_card_id,
+                )
+            ]
+            total_count = len(matching_cards)
+            start = (page - 1) * page_size
+            cards = matching_cards[start:start + page_size]
+        else:
+            total_count = query.count()
+            cards = query.offset((page - 1) * page_size).limit(page_size).all()
         _schedule_search_page_metadata_enrichment(background_tasks, cards)
         card_dicts = _with_collection_summary(
             db,
@@ -904,12 +979,36 @@ def migrate_custom_card(
             binder_card.card_id = composite_api_card_id
     db.flush()
 
-    # 5. Update the match before deleting the old custom card so the FK no longer points at it
+    # 5. Preserve private photos when the manual card becomes an official card.
+    # If the owner already uploaded a photo for the official printing, keep
+    # that established target photo rather than replacing it implicitly.
+    custom_photos = db.query(CollectionCardPhoto).filter(
+        CollectionCardPhoto.card_id == custom_card_id
+    ).all()
+    source_photo_owner_ids = {photo.user_id for photo in custom_photos}
+    target_photo_owner_ids = set()
+    if source_photo_owner_ids:
+        target_photo_owner_ids = {
+            user_id
+            for (user_id,) in db.query(CollectionCardPhoto.user_id).filter(
+                CollectionCardPhoto.card_id == composite_api_card_id,
+                CollectionCardPhoto.user_id.in_(source_photo_owner_ids),
+            ).all()
+        }
+    for custom_photo in custom_photos:
+        if custom_photo.user_id in target_photo_owner_ids:
+            db.delete(custom_photo)
+        else:
+            custom_photo.card_id = composite_api_card_id
+            target_photo_owner_ids.add(custom_photo.user_id)
+    db.flush()
+
+    # 6. Update the match before deleting the old custom card so the FK no longer points at it
     match.custom_card_id = composite_api_card_id
     match.api_card_id = api_card_id
     match.status = "migrated"
 
-    # 6. Delete the old custom card
+    # 7. Delete the old custom card
     old_card = db.query(Card).filter(Card.id == custom_card_id).first()
     if old_card:
         db.delete(old_card)

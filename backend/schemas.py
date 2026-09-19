@@ -1,6 +1,7 @@
 from pydantic import BaseModel, Field
-from typing import Optional, List, Any, Literal
+from typing import Optional, List, Any, Literal, Dict
 from datetime import datetime, date
+from services.collection_variants import CollectionVariant
 
 
 class SetBase(BaseModel):
@@ -47,6 +48,7 @@ class CardBase(BaseModel):
     weaknesses: Optional[List[Any]] = None
     resistances: Optional[List[Any]] = None
     dex_ids: Optional[List[int]] = None
+    pokedex_entry_ids: Optional[List[str]] = None
     cardmarket_products: Optional[List[Any]] = None
     retreat: Optional[int] = None
     playable_fingerprint: Optional[str] = None
@@ -131,11 +133,30 @@ class CardWithSet(CardBase):
     set_ref: Optional[SetBase] = None
 
 
+class PrintingDetailTagCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class PrintingDetailTagUpdate(BaseModel):
+    name: str = Field(min_length=1, max_length=80)
+
+
+class PrintingDetailTagResponse(BaseModel):
+    id: int
+    name: str
+    usage_count: int = 0
+    created_at: Optional[datetime] = None
+
+    class Config:
+        from_attributes = True
+
+
 class CollectionItemCreate(BaseModel):
     card_id: str
     quantity: int = Field(default=1, ge=1, le=999)
     condition: str = "NM"
-    variant: Optional[str] = "Normal"
+    variant: CollectionVariant = CollectionVariant.NORMAL
+    printing_details: List[str] = Field(default_factory=list, max_length=10)
     purchase_price: Optional[float] = None
     lang: str = "en"  # fixed TCGdex language of this card item
 
@@ -143,7 +164,8 @@ class CollectionItemCreate(BaseModel):
 class CollectionItemUpdate(BaseModel):
     quantity: Optional[int] = Field(default=None, ge=1, le=999)
     condition: Optional[str] = None
-    variant: Optional[str] = None
+    variant: Optional[CollectionVariant] = None
+    printing_details: Optional[List[str]] = Field(default=None, max_length=10)
     purchase_price: Optional[float] = None
     lang: Optional[str] = None
 
@@ -174,8 +196,11 @@ class CollectionItemResponse(BaseModel):
     id: int
     card_id: str
     quantity: int
+    allocated_quantity: int = 0
+    available_quantity: int = 0
     condition: str
-    variant: str = "Normal"
+    variant: CollectionVariant = CollectionVariant.NORMAL
+    printing_details: List[PrintingDetailTagResponse] = Field(default_factory=list)
     purchase_price: Optional[float] = None
     lang: str = "en"
     added_at: Optional[datetime] = None
@@ -233,20 +258,22 @@ class PriceHistoryResponse(BaseModel):
 
 
 class BinderCreate(BaseModel):
-    name: str
+    name: str = Field(min_length=1, max_length=255)
     description: Optional[str] = None
     color: str = "#EE1515"
     binder_type: str = "collection"
     format: Optional[str] = None
+    target_size: Optional[Literal[20, 40, 60]] = None
     icon_pokemon_id: Optional[int] = None
 
 
 class BinderUpdate(BaseModel):
-    name: Optional[str] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
     description: Optional[str] = None
     color: Optional[str] = None
     binder_type: Optional[str] = None
     format: Optional[str] = None
+    target_size: Optional[Literal[20, 40, 60]] = None
     icon_pokemon_id: Optional[int] = None
     is_public: Optional[bool] = None
 
@@ -271,14 +298,148 @@ class BinderResponse(BaseModel):
     color: str
     binder_type: str = "collection"
     format: Optional[str] = None
+    target_size: Optional[Literal[20, 40, 60]] = None
     icon_pokemon_id: Optional[int] = None
     created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
     card_count: int = 0
     unique_card_count: int = 0
     is_public: bool = False
 
     class Config:
         from_attributes = True
+
+
+class DeckCreate(BaseModel):
+    name: str = Field(min_length=1, max_length=255)
+    binder_type: Literal["deck", "physical_deck"] = "deck"
+    target_size: Literal[20, 40, 60] = 60
+    description: Optional[str] = None
+    format: Literal["Standard", "Expanded", "Unlimited", "Casual"] = "Casual"
+
+
+class DeckUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
+    target_size: Optional[Literal[20, 40, 60]] = None
+    description: Optional[str] = None
+    format: Optional[Literal["Standard", "Expanded", "Unlimited", "Casual"]] = None
+    is_public: Optional[bool] = None
+
+
+class DeckEntryCreate(BaseModel):
+    card_id: str
+    required_quantity: int = Field(default=1, ge=1, le=99)
+
+
+class DeckEntryUpdate(BaseModel):
+    required_quantity: int = Field(ge=1, le=99)
+
+
+class DeckAllocatedPrintResponse(BaseModel):
+    collection_item_id: int
+    quantity: int
+    condition: str
+    variant: CollectionVariant
+    lang: str
+    printing_details: List[PrintingDetailTagResponse] = Field(default_factory=list)
+
+
+class DeckEntryResponse(BaseModel):
+    id: int
+    card_id: str
+    required_quantity: int
+    owned_quantity: int = 0
+    shortage: int = 0
+    reserved_elsewhere: int = 0
+    reserved_in_this_deck: int = 0
+    allocated_quantity: int = 0
+    available_quantity: int = 0
+    display_variant: Optional[Dict[str, Any]] = None
+    allocated_prints: List[DeckAllocatedPrintResponse] = Field(default_factory=list)
+    card: Optional[CardWithSet] = None
+
+
+class DeckCopyLimitWarning(BaseModel):
+    name: str
+    quantity: int
+
+
+class DeckValidationCheck(BaseModel):
+    code: str
+    status: Literal["pass", "fail", "unavailable"]
+    severity: Literal["error", "warning", "info"]
+    message: str
+    details: Dict[str, Any] = Field(default_factory=dict)
+
+
+class DeckValidationResponse(BaseModel):
+    valid: bool
+    errors: List[DeckValidationCheck] = Field(default_factory=list)
+    warnings: List[DeckValidationCheck] = Field(default_factory=list)
+    checks: List[DeckValidationCheck] = Field(default_factory=list)
+
+
+class DeckProbabilityAccess(BaseModel):
+    count: int
+    opening_probability: float
+    cards_seen_probability: float
+
+
+class DeckProbabilityBasicPokemon(BaseModel):
+    count: int
+    at_least_one: float
+    none: float
+
+
+class DeckProbabilityPrizeRisk(BaseModel):
+    at_least_one: float
+    all_copies: float
+    expected_copies: float
+
+
+class DeckProbabilityKeyCard(BaseModel):
+    name: str
+    copies: int
+    opening_probability: float
+    cards_seen_probability: float
+    prize_risk: DeckProbabilityPrizeRisk
+
+
+class DeckProbabilityResponse(BaseModel):
+    deck_size: int
+    opening_hand_size: int
+    subsequent_draws: int
+    cards_seen: int
+    prize_count: int
+    basic_pokemon: DeckProbabilityBasicPokemon
+    outs: Dict[str, DeckProbabilityAccess]
+    key_card: Optional[DeckProbabilityKeyCard] = None
+
+
+class DeckResponse(BaseModel):
+    id: int
+    name: str
+    binder_type: Literal["deck", "physical_deck"] = "deck"
+    color: str = "#EE1515"
+    icon_pokemon_id: Optional[int] = None
+    target_size: Literal[20, 40, 60]
+    description: Optional[str] = None
+    format: Literal["Standard", "Expanded", "Unlimited", "Casual"] = "Casual"
+    is_public: bool = False
+    shared_conflict_count: int = 0
+    shared_missing_copy_count: int = 0
+    created_at: Optional[datetime] = None
+    updated_at: Optional[datetime] = None
+    current_card_count: int = 0
+    remaining_to_target: int = 0
+    over_target_by: int = 0
+    missing_copy_count: int = 0
+    status: Literal["under", "complete", "over"] = "under"
+    composition_counts: Dict[str, int] = Field(default_factory=lambda: {"Pokemon": 0, "Trainer": 0, "Energy": 0, "Other": 0})
+    entries: List[DeckEntryResponse] = Field(default_factory=list)
+    copy_limit_warnings: List[DeckCopyLimitWarning] = Field(default_factory=list)
+    validation: Optional[DeckValidationResponse] = None
+    analysis: Optional[Dict[str, Any]] = None
 
 
 class ProductPurchaseCreate(BaseModel):
@@ -356,7 +517,8 @@ class ProductLedgerEntryResponse(BaseModel):
     card_name: Optional[str] = None
     set_id: Optional[str] = None
     card_number: Optional[str] = None
-    variant: Optional[str] = None
+    variant: Optional[CollectionVariant] = None
+    printing_details: List[str] = Field(default_factory=list)
     condition: Optional[str] = None
     lang: Optional[str] = None
     notes: Optional[str] = None
@@ -376,7 +538,8 @@ class ProductCardResponse(BaseModel):
     active_quantity: int
     sold_quantity: int
     condition: Optional[str] = None
-    variant: str = "Normal"
+    variant: CollectionVariant = CollectionVariant.NORMAL
+    printing_details: List[str] = Field(default_factory=list)
     lang: str = "en"
     purchase_price: Optional[float] = None
     linked_at: Optional[datetime] = None
@@ -432,7 +595,8 @@ class TradeIncomingItemCreate(BaseModel):
     card_id: str
     quantity: int = Field(default=1, ge=1, le=999)
     condition: str = "NM"
-    variant: Optional[str] = "Normal"
+    variant: CollectionVariant = CollectionVariant.NORMAL
+    printing_details: List[str] = Field(default_factory=list, max_length=10)
     lang: str = "en"
     value_per_card: Optional[float] = Field(default=None, ge=0)
     purchase_price: Optional[float] = Field(default=None, ge=0)
@@ -452,7 +616,8 @@ class TradeIncomingItemUpdate(BaseModel):
     card_id: Optional[str] = None
     quantity: int = Field(default=1, ge=1, le=999)
     condition: str = "NM"
-    variant: Optional[str] = "Normal"
+    variant: CollectionVariant = CollectionVariant.NORMAL
+    printing_details: Optional[List[str]] = Field(default=None, max_length=10)
     lang: str = "en"
     notes: Optional[str] = None
 
@@ -493,7 +658,8 @@ class TradeItemResponse(BaseModel):
     card_name: Optional[str] = None
     set_id: Optional[str] = None
     card_number: Optional[str] = None
-    variant: Optional[str] = None
+    variant: Optional[CollectionVariant] = None
+    printing_details: List[str] = Field(default_factory=list)
     condition: Optional[str] = None
     lang: Optional[str] = None
     notes: Optional[str] = None
@@ -521,7 +687,7 @@ class TradeResponse(BaseModel):
 
 class TradeValuationItem(BaseModel):
     card_id: str
-    variant: Optional[str] = "Normal"
+    variant: CollectionVariant = CollectionVariant.NORMAL
     quantity: int = Field(default=1, ge=1, le=999)
 
 
@@ -546,3 +712,4 @@ class SyncLogResponse(BaseModel):
 class ProfileUpdate(BaseModel):
     is_profile_public: Optional[bool] = None
     public_show_values: Optional[bool] = None
+    wishlist_visibility: Optional[Literal["private", "trade_matches", "public"]] = None
