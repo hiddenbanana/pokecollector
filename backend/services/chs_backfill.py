@@ -68,3 +68,44 @@ def group_cards_by_number(cards: list[dict]) -> dict[str, list[dict]]:
         if parsed is not None:
             grouped[parsed[1]].append(card)
     return dict(grouped)
+
+
+def build_borrowed_card(set_row, number3: str, cards: list[dict]) -> dict:
+    """Fold one card number's rarity-tier rows into a single upsert-ready dict."""
+    tcg_set_id = set_row.tcg_set_id
+    lang = set_row.lang or "zh-cn"
+    tcg_card_id = f"{tcg_set_id}-{number3}"
+    card: dict = {
+        "id": f"{tcg_card_id}_{lang}",
+        "tcg_card_id": tcg_card_id,
+        "set_id": tcg_set_id,
+        "number": number3,
+        "lang": lang,
+        "is_custom": False,
+        "is_digital": bool(getattr(set_row, "is_digital", False)),
+        "data_source_provider": PROVIDER,
+        "variants_normal": False,
+        "variants_reverse": False,
+        "variants_holo": False,
+    }
+
+    base_row = None
+    for row in cards:
+        details = row.get("details", {}) or {}
+        key = variant_key_for_rarity_text(details.get("rarityText"))
+        card[f"variants_{key}"] = True
+        if key == "normal":
+            base_row = row
+
+    base_row = base_row or (cards[0] if cards else {})
+    details = base_row.get("details", {}) or {}
+    card["name"] = details.get("cardName") or base_row.get("name") or tcg_card_id
+    card["rarity"] = map_rarity(details.get("rarityText"))
+
+    image_path = base_row.get("image")
+    if image_path:
+        image_url = f"{chs_client.IMAGE_BASE_URL}/{image_path}"
+        card["images_small"] = image_url
+        card["images_large"] = image_url
+
+    return card
