@@ -6,6 +6,7 @@ from database import get_db
 from models import SyncLog, User
 from services.sync_service import perform_sync, perform_price_sync
 from scripts.backfill_tcgcsv import run as run_tcgcsv_backfill
+from scripts.backfill_chs import run as run_chs_backfill
 import datetime
 import logging
 
@@ -58,6 +59,25 @@ def backfill_japanese(payload: JapaneseBackfillRequest,
         raise HTTPException(status_code=400, detail="Provide set_id or all_short_ja")
     results = run_tcgcsv_backfill(
         db, set_id=payload.set_id, all_short_ja=payload.all_short_ja, dry_run=not payload.apply)
+    return {"results": results}
+
+
+class ChineseBackfillRequest(BaseModel):
+    set_id: str | None = None
+    all_empty_chs: bool = False
+    apply: bool = False
+
+
+@router.post("/backfill-chinese")
+def backfill_chinese(payload: ChineseBackfillRequest,
+                     db: Session = Depends(get_db),
+                     current_user: User = Depends(get_current_user)):
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    if not payload.set_id and not payload.all_empty_chs:
+        raise HTTPException(status_code=400, detail="Provide set_id or all_empty_chs")
+    results = run_chs_backfill(
+        db, set_id=payload.set_id, all_empty_chs=payload.all_empty_chs, dry_run=not payload.apply)
     return {"results": results}
 
 
