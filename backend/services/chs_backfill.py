@@ -109,3 +109,42 @@ def build_borrowed_card(set_row, number3: str, cards: list[dict]) -> dict:
         card["images_large"] = image_url
 
     return card
+
+
+@dataclass
+class BackfillPlan:
+    set_db_id: str
+    tcg_set_id: str
+    cards: list[dict] = field(default_factory=list)
+    skipped_reason: str | None = None
+
+
+def _native_numbers(db: Session, tcg_set_id: str, lang: str) -> set[str]:
+    rows = db.query(Card.number).filter(
+        Card.set_id == tcg_set_id,
+        Card.lang == lang,
+        Card.data_source_provider.is_(None),
+    ).all()
+    return {str(r[0]) for r in rows if r[0] is not None}
+
+
+def plan_backfill(db: Session, set_row: Set, *, client=chs_client) -> BackfillPlan:
+    plan = BackfillPlan(set_db_id=set_row.id, tcg_set_id=set_row.tcg_set_id)
+    lang = set_row.lang or "zh-cn"
+    try:
+        collection = client.get_collection(set_row.tcg_set_id)
+    except chs_client.CHSDatasetError as exc:
+        plan.skipped_reason = f"CHS dataset unavailable: {exc}"
+        return plan
+
+    if collection is None:
+        plan.skipped_reason = f"no CHS collection found for commodityCode {set_row.tcg_set_id!r}"
+        return plan
+
+    native = _native_numbers(db, set_row.tcg_set_id, lang)
+    grouped = group_cards_by_number(collection.get("cards", []))
+    for number3 in sorted(grouped, key=lambda s: int(s)):
+        if number3 in native:
+            continue
+        plan.cards.append(build_borrowed_card(set_row, number3, grouped[number3]))
+    return plan
