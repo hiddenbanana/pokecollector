@@ -1,4 +1,9 @@
+const LABELS = {
+  tcgplayer: 'TCGplayer',
+  'ptcg-chs': 'PTCG-CHS-Datasets',
+}
+
 export function providerLabel(provider) {
   if (!provider) return ''
-  return provider === 'tcgplayer' ? 'TCGplayer' : provider
+  return LABELS[provider] || provider
 }

@@ -13,4 +13,7 @@ describe('providerLabel', () => {
     expect(providerLabel(undefined)).toBe('')
     expect(providerLabel('')).toBe('')
   })
+  it('maps ptcg-chs to the PTCG-CHS-Datasets label', () => {
+    expect(providerLabel('ptcg-chs')).toBe('PTCG-CHS-Datasets')
+  })
 })
