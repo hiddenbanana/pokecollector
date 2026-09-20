@@ -59,6 +59,7 @@ def main() -> int:
     group.add_argument("--all-short-ja", action="store_true", help="all ja sets with fewer native cards than Set.total")
     parser.add_argument("--apply", action="store_true", help="write to the DB (default is dry-run)")
     parser.add_argument("--yes", action="store_true", help="required with --apply to confirm you have a DB backup")
+    parser.add_argument("--dry-run", action="store_true", help="default; kept for symmetry with --apply")
     parser.add_argument("--per-set-cap", type=int, default=tcgcsv_backfill.DEFAULT_PER_SET_CAP)
     parser.add_argument("--total-cap", type=int, default=tcgcsv_backfill.DEFAULT_TOTAL_CAP)
     args = parser.parse_args()

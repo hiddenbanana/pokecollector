@@ -64,3 +64,10 @@ class PlanBackfillTests(unittest.TestCase):
         plan = bf.plan_backfill(db, db.query(Set).first(), client=client)
         self.assertIsNotNone(plan.skipped_reason)
         self.assertEqual(plan.cards, [])
+
+    def test_null_cards_list_behaves_like_empty(self):
+        db = self._session_with_set()
+        client = _FakeClient({"CSV9.5C": {"commodityCode": "CSV9.5C", "cards": None}})
+        plan = bf.plan_backfill(db, db.query(Set).first(), client=client)
+        self.assertIsNone(plan.skipped_reason)
+        self.assertEqual(plan.cards, [])

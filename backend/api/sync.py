@@ -68,6 +68,8 @@ class ChineseBackfillRequest(BaseModel):
     apply: bool = False
 
 
+# CHS backfill source dataset (PTCG-CHS-Datasets) is non-commercial/no-redistribution
+# licensed — deploy-branch only, never PR this route upstream.
 @router.post("/backfill-chinese")
 def backfill_chinese(payload: ChineseBackfillRequest,
                      db: Session = Depends(get_db),

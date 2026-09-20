@@ -5,6 +5,9 @@ Inserts card numbers as borrowed rows tagged data_source_provider='ptcg-chs'. Ne
 touches native rows or set metadata. Minimal field scope by design: name, number, rarity,
 image, variant flags only — no price/attack/HP data, see
 docs/superpowers/specs/2026-09-19-chs-backfill-failsafe-design.md for why.
+
+Source dataset is non-commercial/no-redistribution licensed — deploy-branch only, never
+PR upstream.
 """
 
 from __future__ import annotations
@@ -64,7 +67,9 @@ def variant_key_for_rarity_text(rarity_text) -> str:
 def group_cards_by_number(cards: list[dict]) -> dict[str, list[dict]]:
     grouped: dict[str, list[dict]] = defaultdict(list)
     for card in cards:
-        parsed = normalize_number(card.get("details", {}).get("collectionNumber"))
+        if not isinstance(card, dict):
+            continue
+        parsed = normalize_number((card.get("details") or {}).get("collectionNumber"))
         if parsed is not None:
             grouped[parsed[1]].append(card)
     return dict(grouped)
@@ -142,7 +147,7 @@ def plan_backfill(db: Session, set_row: Set, *, client=chs_client) -> BackfillPl
         return plan
 
     native = _native_numbers(db, set_row.tcg_set_id, lang)
-    grouped = group_cards_by_number(collection.get("cards", []))
+    grouped = group_cards_by_number(collection.get("cards") or [])
     for number3 in sorted(grouped, key=lambda s: int(s)):
         if number3 in native:
             continue

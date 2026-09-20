@@ -56,3 +56,20 @@ class BackfillHelperTests(unittest.TestCase):
         self.assertEqual(len(grouped["001"]), 2)
         self.assertEqual(len(grouped["002"]), 1)
         self.assertNotIn("", grouped)
+
+    def test_group_cards_by_number_ignores_null_details(self):
+        cards = [
+            {"details": None, "name": "malformed"},
+            {"details": {"collectionNumber": "001/208", "rarityText": "C"}},
+        ]
+        grouped = bf.group_cards_by_number(cards)
+        self.assertEqual(len(grouped["001"]), 1)
+        self.assertEqual(sum(len(v) for v in grouped.values()), 1)
+
+    def test_group_cards_by_number_ignores_non_dict_entries(self):
+        cards = [
+            "not a dict",
+            {"details": {"collectionNumber": "001/208", "rarityText": "C"}},
+        ]
+        grouped = bf.group_cards_by_number(cards)
+        self.assertEqual(len(grouped["001"]), 1)
