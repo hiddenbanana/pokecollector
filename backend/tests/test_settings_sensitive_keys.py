@@ -4,7 +4,7 @@ try:
     from sqlalchemy import create_engine
     from sqlalchemy.orm import sessionmaker
 
-    from api.settings import _get_user_settings, _is_admin
+    from api.settings import _get_user_settings
     from database import Base
     from models import Setting, User
 

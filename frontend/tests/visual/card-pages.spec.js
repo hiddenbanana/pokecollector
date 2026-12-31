@@ -273,6 +273,7 @@ async function installApiFixtures(page) {
       },
       '/api/settings/tcgdex-filter-languages': ['en', 'de'],
       '/api/profile/': { feature_enabled: false, is_profile_public: false },
+      '/api/cards/custom': [],
       '/api/collection/': collection,
       '/api/collection/printing-detail-tags': [
         { id: 11, name: 'Cosmos Holo', usage_count: 3 },
@@ -322,6 +323,248 @@ test.beforeEach(async ({ page }) => {
   await installApiFixtures(page)
 })
 
+async function installPricingMismatchFixtures(page) {
+  const rows = collection.slice(0, 3).map((item, index) => ({
+    ...item, quantity: 1, lang: 'en', variant: 'Holo',
+    card: { ...item.card, name: index < 2 ? 'Raikou ex' : 'Unaffected card',
+      number: ['136', '033', '012'][index], lang: 'en', dex_ids: [243],
+      price_trend: 0.13, price_market: 0.13,
+      cardmarket_products: [{ product_id: index < 2 ? 918849 : 123, variant: 'Holo' }],
+    },
+  }))
+  const calls = []
+  await page.route('**/api/collection/', route => route.fulfill({ json: rows }))
+  await page.route('**/api/pokedex/species', route => route.fulfill({ json: [{ dex_id: 243, name: 'Raikou' }] }))
+  await page.route('**/api/cards/pricing-warnings', route => {
+    const ids = route.request().postDataJSON().card_ids
+    calls.push(ids)
+    return route.fulfill({ json: { warnings: Object.fromEntries(ids.map(id => {
+      const index = rows.findIndex(item => item.card_id === id)
+      const other = rows[index === 0 ? 1 : 0].card
+      return [id, index >= 0 && index < 2 ? [{ code: 'shared_cardmarket_product', severity: 'possible_mismatch', product_id: 918849,
+        other_cards: [{ id: other.id, name: other.name, number: other.number, rarity: other.rarity, set_id: other.set_id, lang: 'en' }],
+      }] : []]
+    })) } })
+  })
+  return { rows, calls }
+}
+
+for (const layout of ['grid', 'list', 'species']) {
+  test(`pricing mismatch opens read-only Prices from ${layout} without changing the collection`, async ({ page }, testInfo) => {
+    const errors = []
+    const writes = []
+    page.on('pageerror', error => errors.push(error.message))
+    page.on('request', request => {
+      if (request.method() !== 'GET' && new URL(request.url()).pathname.startsWith('/api/') && !request.url().endsWith('/pricing-warnings')) writes.push(request.method() + ' ' + request.url())
+    })
+    const { calls } = await installPricingMismatchFixtures(page)
+    await page.goto('/collection')
+    await expect(page.locator('button[data-pricing-warning]:visible')).toHaveCount(2)
+    if (layout === 'list') await page.getByTitle('List view').click()
+    if (layout === 'species') await page.getByRole('button', { name: 'By Pokémon', exact: true }).click()
+    const badges = page.locator('button[data-pricing-warning]:visible')
+    await expect(badges).toHaveCount(2)
+    expect(calls).toHaveLength(1)
+    expect(new Set(calls[0]).size).toBe(3)
+    if (layout !== 'list') {
+      const numbers = page.locator('.unified-card-caption .font-mono')
+      await expect(numbers).toHaveCount(3)
+      expect(await numbers.evaluateAll(nodes => nodes.map(node => ({ number: node.textContent, clipped: node.scrollWidth > node.clientWidth })))).toEqual(expect.arrayContaining([
+        { number: 'VIS 136', clipped: false }, { number: 'VIS 033', clipped: false },
+      ]))
+    }
+    await page.screenshot({ path: testInfo.outputPath(`pricing-mismatch-${layout}-cards.png`) })
+    const rareBadge = page.getByRole('button', { name: 'Possible pricing mismatch: Raikou ex 136', exact: true })
+    await rareBadge.focus()
+    await page.keyboard.press('Enter')
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+    await expect(dialog.getByRole('tab', { name: 'Prices', exact: true })).toHaveAttribute('aria-selected', 'true')
+    const warning = dialog.locator('[data-pricing-warning-details]')
+    await expect(warning).toContainText('Possible pricing mismatch')
+    await expect(warning).toContainText('918849')
+    await expect(warning).toContainText('Raikou ex')
+    await expect(warning).toContainText('033')
+    await expect(warning).toContainText('Shared products can be legitimate')
+    await expect(dialog.getByRole('link', { name: 'Holo', exact: true })).toHaveAttribute('href', 'https://www.cardmarket.com/en/Pokemon/Products?idProduct=918849')
+    await expect(dialog).toContainText('0.13')
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
+    const warningBox = await warning.boundingBox()
+    expect(warningBox.width).toBeGreaterThan(200)
+    await page.screenshot({ path: testInfo.outputPath(`pricing-mismatch-${layout}.png`) })
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    await expect(rareBadge).toBeFocused()
+    expect(calls).toHaveLength(1)
+    expect(writes).toEqual([])
+    expect(errors).toEqual([])
+  })
+}
+
+test('pricing mismatch remains visible in the normal card details and search results', async ({ page }) => {
+  const { rows } = await installPricingMismatchFixtures(page)
+  await page.route('**/api/cards/search?*', route => route.fulfill({ json: { data: rows.map(item => item.card), total_count: 3, page: 1, page_size: 40 } }))
+  await page.goto('/collection')
+  await expect(page.locator('button[data-pricing-warning]:visible')).toHaveCount(2)
+  await page.locator('.unified-card-primary-action[aria-label^="Raikou ex"]').first().click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('tab', { name: 'Prices', exact: true }).click()
+  await expect(dialog.locator('[data-pricing-warning-details]')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await page.goto('/search?q=Raikou')
+  await expect(page.locator('button[data-pricing-warning]:visible')).toHaveCount(2)
+})
+
+
+for (const surface of ['collection', 'deck', 'planned binder', 'physical binder']) {
+  test(`digit-first set codes work in the ${surface} browser`, async ({ page }) => {
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    const digitCard = card(99, {
+      id: '30th-001_de', name: 'Owei', number: '001', lang: 'de', set_id: '30th',
+      set_ref: { id: '30th_de', tcg_set_id: '30th', name: 'Anniversary', abbreviation: '30C' },
+    })
+    const rows = [{ id: 99, card_id: digitCard.id, quantity: 1, available_quantity: 1, lang: 'de', variant: 'Normal', condition: 'NM', printing_details: [], card: digitCard }, collection[0]]
+    await page.route('**/api/collection/', route => route.fulfill({ json: rows }))
+    if (surface === 'physical binder') {
+      await page.route('**/api/binders/11/cards**', route => route.fulfill({ json: {
+        binder: { ...plannedBinder, id: 11, name: 'Physical Binder', binder_type: 'collection' }, cards: [],
+        available_collection_item_quantities: { 99: 1, 1: 2 },
+      } }))
+    }
+    await page.goto(surface === 'collection' ? '/collection' : surface === 'deck' ? '/decks/1' : surface === 'physical binder' ? '/binders/11' : '/binders/10')
+    if (surface !== 'collection') await page.getByRole('button', { name: 'Add cards', exact: true }).click()
+    const input = page.getByPlaceholder(surface === 'collection' ? /Search cards/ : 'Search your collection').first()
+    const target = surface === 'collection' ? page.getByRole('button', { name: /Owei/ }) : page.getByRole('button', { name: 'Select Owei', exact: true })
+    for (const query of ['30C 001', '30c 1', ' 30C   0001 ']) {
+      await input.fill(query)
+      await expect(target).toBeVisible()
+    }
+    await input.fill('30C 999')
+    await expect(target).toHaveCount(0)
+    await input.fill('Owei')
+    await expect(target).toBeVisible()
+    await input.fill('')
+    await expect(target).toBeVisible()
+    expect(errors).toEqual([])
+  })
+}
+
+
+test('digit-first Card Search keeps the query through direct links and reloads', async ({ page }) => {
+  const queries = []
+  await page.route('**/api/cards/search?*', route => {
+    const params = new URL(route.request().url()).searchParams
+    const query = params.get('q') || params.get('name') || ''
+    queries.push(query)
+    const matches = /^30c\s+0*1$/i.test(query.trim())
+    return route.fulfill({ json: { data: matches ? [card(99, { id: '30th-001_de', name: 'Owei', number: '001', set_id: '30th', set_ref: { id: '30th_de', name: 'Anniversary', abbreviation: '30C' } })] : [], total_count: matches ? 1 : 0, page: 1, page_size: 20 } })
+  })
+  const result = page.getByRole('button', { name: 'Owei', exact: true })
+  await page.goto('/search?q=30C%20001')
+  await expect(result).toBeVisible()
+  expect(queries).toContain('30C 001')
+  await page.reload()
+  await expect(result).toBeVisible()
+  expect(queries.filter(q => q === '30C 001').length).toBeGreaterThanOrEqual(2)
+})
+
+for (const binderType of ['collection', 'wishlist']) {
+  test(`binder card dialog opens and updates quantities in a ${binderType} binder`, async ({ page }) => {
+    const errors = []
+    page.on('pageerror', error => errors.push(error.message))
+    let requiredQuantity = 2
+    const updates = []
+    await page.route('**/api/binders/11/cards**', route => route.fulfill({ json: {
+      binder: { id: 11, name: 'Dialog regression binder', binder_type: binderType, color: '#e3000b' },
+      cards: [{
+        ...card(1), binder_card_id: 110, collection_item_id: 1,
+        card: { id: 'visual-card-1', name: 'Visual card 1', images_small: null, images_large: null },
+        required_quantity: requiredQuantity, owned_quantity: 3, collection_quantity: 3,
+        quantity: requiredQuantity, max_assignable_quantity: 3, available_quantity: 3 - requiredQuantity,
+        missing_quantity: 0,
+      }],
+      available_collection_item_quantities: { 1: 3 - requiredQuantity },
+    } }))
+    await page.route('**/api/binders/11/entries/110', route => {
+      requiredQuantity = route.request().postDataJSON().required_quantity
+      updates.push(requiredQuantity)
+      return route.fulfill({ json: { required_quantity: requiredQuantity } })
+    })
+    await page.route('**/api/binders/11/entries/110/equivalent-prints?*', route => route.fulfill({ json: { equivalents: [] } }))
+    await page.goto('/binders/11')
+    await page.getByTestId('card-list-gallery').getByRole('button', { name: 'Visual card 1', exact: true }).click()
+    const dialog = page.getByRole('dialog')
+    await expect(dialog).toBeVisible()
+    const quantity = dialog.getByText(binderType === 'collection' ? 'Copies in this binder' : 'Any finish · Required in binder', { exact: true }).locator('..')
+    await quantity.getByRole('button').first().click()
+    await expect.poll(() => updates).toEqual([1])
+    await expect(quantity.getByRole('button').first()).toBeDisabled()
+    await quantity.getByRole('button').last().click()
+    await expect.poll(() => updates).toEqual([1, 2])
+    await page.keyboard.press('Escape')
+    await expect(dialog).toHaveCount(0)
+    await expect(page.getByTestId('card-list-gallery')).toBeVisible()
+    await page.getByTestId('card-list-gallery').getByRole('button', { name: 'Visual card 1', exact: true }).click()
+    await expect(page.getByRole('dialog')).toBeVisible()
+    await page.getByRole('dialog').getByRole('button', { name: 'Done', exact: true }).click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    expect(errors).toEqual([])
+  })
+}
+
+test('binder card dialog switches between catalogue and private photos', async ({ page }) => {
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
+  const photo = await (await page.request.get('/cardback.jpg')).body()
+  await page.route('**/api/images/card/**', route => {
+    expect(route.request().headers().authorization).toBe('Bearer visual-test-token')
+    return route.fulfill({
+      contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="96"><rect width="64" height="96" fill="blue"/></svg>',
+    })
+  })
+  const referenceCard = card(1, {
+    images_small: 'https://example.test/card-low.webp',
+    images_large: 'https://example.test/card-high.webp',
+  })
+  await page.route('**/api/collection/1/photo', route => route.fulfill({ status: 200, contentType: 'image/jpeg', body: photo }))
+  await page.route('**/api/binders/11/cards**', route => route.fulfill({ json: {
+    binder: { id: 11, name: 'Photo regression binder', binder_type: 'collection', color: '#e3000b' },
+    cards: [{
+      ...referenceCard, binder_card_id: 110, collection_item_id: 1,
+      card: { id: referenceCard.id, name: referenceCard.name, images_small: referenceCard.images_small, images_large: referenceCard.images_large },
+      has_scan_photo: true, required_quantity: 1, owned_quantity: 1, collection_quantity: 1,
+      quantity: 1, missing_quantity: 0, max_assignable_quantity: 1,
+    }],
+    available_collection_item_quantities: {},
+  } }))
+  await page.route('**/api/binders/11/entries/110/equivalent-prints?*', route => route.fulfill({ json: { equivalents: [] } }))
+  await page.goto('/binders/11')
+  await page.getByTestId('card-list-gallery').getByRole('button', { name: 'Visual card 1', exact: true }).click()
+  const dialog = page.getByRole('dialog')
+  const source = dialog.getByRole('group', { name: 'Choose card image' })
+  await expect(source).toBeVisible()
+  await expect(source.getByRole('button', { name: 'Catalogue', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  const artwork = dialog.getByRole('img', { name: 'Visual card 1', exact: true })
+  await expect(artwork).toHaveAttribute('src', /^blob:/)
+  await expect(artwork).toHaveJSProperty('naturalWidth', 64)
+  await expect.poll(() => artwork.evaluate(async image => (await (await fetch(image.src)).blob()).type)).toBe('image/svg+xml')
+  await source.getByRole('button', { name: 'My card', exact: true }).click()
+  await expect(source.getByRole('button', { name: 'My card', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(artwork).toHaveAttribute('src', /^blob:/)
+  await expect.poll(() => artwork.evaluate(async image => (await (await fetch(image.src)).blob()).type)).toBe('image/jpeg')
+  await expect.poll(() => artwork.evaluate(image => image.complete && image.naturalWidth > 0)).toBe(true)
+  await source.getByRole('button', { name: 'Catalogue', exact: true }).click()
+  await expect(artwork).toHaveAttribute('src', /^blob:/)
+  await expect(artwork).toHaveJSProperty('naturalWidth', 64)
+  await expect.poll(() => artwork.evaluate(async image => (await (await fetch(image.src)).blob()).type)).toBe('image/svg+xml')
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(page.getByTestId('card-list-gallery')).toBeVisible()
+  expect(errors).toEqual([])
+})
+
 test('legacy physical-deck workflow redirects to the unified Deck editor', async ({ page }) => {
   await page.goto('/decks/1/build')
   await page.waitForURL('**/decks/1')
@@ -330,6 +573,8 @@ test('legacy physical-deck workflow redirects to the unified Deck editor', async
 })
 
 test('Real Deck uses the unified editor without a manual assignment step', async ({ page }) => {
+  const errors = []
+  page.on('pageerror', error => errors.push(error.message))
   const realDeck = {
     ...deck,
     binder_type: 'physical_deck',
@@ -339,10 +584,13 @@ test('Real Deck uses the unified editor without a manual assignment step', async
   }
   await page.route('**/api/decks/1', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(realDeck) }))
   await page.goto('/decks/1')
+  // Initial development compilation is readiness, not an editor interaction.
+  await expect(page.getByRole('heading', { name: realDeck.name, exact: true })).toBeVisible({ timeout: 15_000 })
   await expect(page.getByText('Real Deck', { exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Make Planned Deck' })).toBeVisible()
   await expect(page.getByRole('button', { name: 'Physical deck (optional)' })).toHaveCount(0)
   await expect(page.locator('header').getByRole('button', { name: 'Add missing to wishlist' })).toHaveCount(0)
+  expect(errors).toEqual([])
 })
 
 test('deck editor expands structured validation details', async ({ page }) => {
@@ -367,7 +615,10 @@ test('deck editor dims a card when no required copy is owned', async ({ page }) 
   await page.route('**/api/decks/1', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(missingDeck) }))
   await page.goto('/decks/1')
   const missingCard = page.locator('.unified-card-frame').filter({ has: page.getByRole('button', { name: /Open Pikachu with a deliberately long aligned card name/ }) })
-  await expect(missingCard.locator('.unified-card-missing-overlay')).toBeVisible()
+  await expect(missingCard.locator('[data-completion-fraction]')).toHaveAttribute('data-completion-fraction', '0')
+  const grayscale = missingCard.locator('.unified-card-progress-grayscale')
+  await expect(grayscale).toBeVisible()
+  await expect(grayscale).toHaveCSS('--card-missing-boundary', '100%')
 })
 
 test('deck editor renders quantity-weighted analytics on desktop and mobile', async ({ page }) => {
@@ -468,7 +719,15 @@ test('legacy deck inventory route returns to Card Lists', async ({ page }) => {
 test('real Collection list keeps shared artwork, identity, and fallback treatment', async ({ page }) => {
   await page.goto('/collection')
   await page.getByTitle('List view').click()
+  // :visible also matches off-screen rows. Load their lazy artwork before
+  // capturing the complete list, then restore the original viewport.
+  const initialScroll = await page.evaluate(() => ({ x: window.scrollX, y: window.scrollY }))
+  for (const artwork of await page.locator('.unified-card-compact-artwork:visible').all()) {
+    await artwork.scrollIntoViewIfNeeded()
+    await expect(artwork.locator('.unified-card-skeleton')).toHaveCount(0)
+  }
   await expectVisibleArtwork(page)
+  await page.evaluate(({ x, y }) => window.scrollTo(x, y), initialScroll)
 
   await expect(page.locator(
     '.unified-card-frame[style*="--pc-card-border-image"]:visible',
@@ -493,9 +752,44 @@ test('Collection price tabs reuse the complete shared card price details', async
   await expect(dialog.getByText('Price History')).toBeVisible()
 })
 
+for (const profiles of [[], ['cosmos'], ['cosmos', 'swholo']]) {
+  test(`API-driven Printing details offers exactly ${profiles.length} published effects`, async ({ page }) => {
+    let optionRequests = 0
+    await page.route('**/api/collection/printing-detail-options?*', async route => {
+      optionRequests++
+      await route.fulfill({ json: profiles.map(profile => ({
+        key: profile === 'swholo' ? 'striped' : profile,
+        value: profile === 'swholo' ? '@holo/striped' : '@holo/cosmos',
+        name: profile === 'swholo' ? 'Holo · Striped' : 'Holo · Cosmos', foil_profile: profile,
+      })) })
+    })
+    await page.goto('/collection')
+    await page.getByRole('button', { name: /^Visual card 4/ }).click()
+    const dialog = page.getByRole('dialog')
+    await dialog.getByRole('tab', { name: 'Manage copies' }).click()
+    const search = dialog.getByPlaceholder('Search or create a printing detail').first()
+    await search.fill('Holo')
+    await expect.poll(() => optionRequests).toBeGreaterThan(0)
+    for (const [profile, label] of [['cosmos', 'Holo · Cosmos'], ['swholo', 'Holo · Striped']]) {
+      const option = dialog.getByRole('button', { name: new RegExp(`^${label}(?: |$)`) })
+      if (profiles.includes(profile)) await expect(option).toBeEnabled()
+      else await expect(option).toHaveCount(0)
+    }
+    if (profiles.length) {
+      await dialog.getByRole('button', { name: /^Holo · Cosmos(?: |$)/ }).click()
+      await expect(dialog.getByRole('button', { name: 'Remove Holo · Cosmos', exact: true })).toBeVisible()
+      await search.fill('Holo')
+      if (profiles.length > 1) {
+        await expect(dialog.getByRole('button', { name: /^Holo · Striped(?: |$)/ })).toHaveCount(0)
+      }
+    }
+  })
+}
+
 test('Collection displays and reuses printing-detail tags in the owned-card editor', async ({ page }) => {
   await page.goto('/collection')
-  await expect(page.getByText('Cosmos Holo', { exact: true }).first()).toBeVisible()
+  // Printing details belong in the editor/list, never over the artwork.
+  await expect(page.locator('.unified-card-art').getByText('Cosmos Holo', { exact: true })).toHaveCount(0)
   await page.getByRole('button', { name: /Visual card 1/ }).click()
 
   const dialog = page.getByRole('dialog')
@@ -505,6 +799,473 @@ test('Collection displays and reuses printing-detail tags in the owned-card edit
   const tagSearch = dialog.getByPlaceholder('Search or create a printing detail').first()
   await tagSearch.fill('Expansion')
   await expect(dialog.getByText('Expansion Stamp', { exact: true })).toBeVisible()
+})
+
+for (const surface of ['Collection', 'card search']) {
+  for (const action of ['remove', 'update', 'remove without detail']) {
+    test(`${surface} explains a rejected collection ${action} and keeps the card`, async ({ page }) => {
+      const removing = action.startsWith('remove')
+      const detail = action === 'remove without detail' ? '' : removing
+        ? 'This collection item is linked to a product. Sell or unlink the product card before removing it from the active collection.'
+        : 'Collection quantity cannot be lower than 2 active product-linked copies. Sell or unlink those product cards first.'
+      // Availability and mutation failures have independent accessible status messages.
+      const availabilityWarning = 'Effect availability could not be checked. Your saved tags have not been changed.'
+      await page.route('**/api/collection/printing-detail-options?*', route =>
+        route.fulfill({ status: 503, json: { detail: 'Effect catalogue unavailable' } }))
+      const requests = []
+      await page.route('**/api/collection/1', route => {
+        requests.push(route.request().method())
+        return route.fulfill({ status: detail ? 409 : 500, json: { detail } })
+      })
+      if (surface === 'card search') {
+        await page.route('**/api/cards/custom', route => route.fulfill({ json: [] }))
+        await page.route('**/api/cards/search?*', route => route.fulfill({ json: {
+          data: [{ ...collection[0].card, owned_quantity: 2, owned_items: [collection[0]] }],
+          total_count: 1,
+          page: 1,
+          page_size: 20,
+        } }))
+      }
+      await page.goto(surface === 'Collection' ? '/collection' : '/search?q=Visual')
+      await page.getByRole('button', { name: /^Visual card 1/ }).press('Enter')
+      const dialog = page.getByRole('dialog')
+      await dialog.getByRole('tab', { name: surface === 'Collection' ? 'Manage copies' : 'Owned copies' }).click()
+      if (removing) {
+        await dialog.getByTitle('Remove from collection', { exact: true }).click()
+        if (surface === 'Collection') {
+          await page.getByRole('button', { name: 'Remove', exact: true }).click()
+        }
+      } else {
+        await dialog.getByRole('spinbutton').first().fill('1')
+        if (surface === 'Collection') {
+          await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+        } else {
+          await dialog.getByRole('spinbutton').first().press('Enter')
+        }
+      }
+      await expect.poll(() => requests).toEqual([removing ? 'DELETE' : 'PUT'])
+      const rejectionMessage = detail || 'Failed to remove'
+      await expect(page.getByRole('status').filter({ hasText: rejectionMessage })).toHaveText(rejectionMessage)
+      if (surface === 'Collection') {
+        await expect(dialog.getByRole('status').filter({ hasText: availabilityWarning })).toHaveText(availabilityWarning)
+      }
+      await expect(dialog).toBeVisible()
+      await expect(dialog.getByTitle('Remove from collection', { exact: true })).toBeEnabled()
+    })
+  }
+}
+test('Collection dialog links each product source to its product cards panel', async ({ page }) => {
+  const productName = 'Scarlet & Violet Booster Box'
+  const source = {
+    product_card_id: 701,
+    product_id: 71,
+    product_name: productName,
+    product_type: 'Booster Box',
+    purchase_date: '2026-05-30',
+    active_quantity: 2,
+    initial_quantity: 2,
+  }
+  const product = {
+    id: 71,
+    product_name: productName,
+    product_type: 'Booster Box',
+    purchase_price: 100,
+    purchase_date: '2026-05-30',
+    lifecycle_status: 'opened',
+    product_cards: [],
+    ledger_entries: [],
+  }
+  await page.route('**/api/collection/', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify(collection.map(item => item.id === 1
+      ? { ...item, product_sources: [source] }
+      : item)),
+  }))
+  await page.route('**/api/products/**', route => {
+    const url = new URL(route.request().url())
+    if (url.pathname === '/api/products/') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([product]),
+      })
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({}) })
+  })
+
+  await page.goto('/collection')
+  await page.getByRole('button', { name: /Visual card 1/ }).click()
+  const dialog = page.getByRole('dialog')
+  const ownedTab = dialog.getByRole('tab', { name: 'Owned copies' })
+  await ownedTab.click()
+  await expect(ownedTab).toHaveAttribute('aria-selected', 'true')
+  await expect(dialog.getByText(productName, { exact: true })).toBeVisible()
+  await expect(dialog.getByText(/2026-05-30/)).toBeVisible()
+  const sourceList = dialog.getByRole('region', { name: 'Found in' })
+  await expect(sourceList).toHaveClass(/rounded-xl/)
+  await expect(sourceList).toHaveClass(/border-border/)
+  await expect(sourceList).toHaveClass(/bg-bg-card/)
+  await expect(sourceList.locator('li').first()).not.toHaveClass(/rounded|border|bg-/)
+  const cardSummary = dialog.getByText('Normal', { exact: true }).locator('..').locator('..')
+  await expect(cardSummary).not.toHaveClass(/bg-bg-card/)
+  await expect(cardSummary).not.toHaveClass(/(?:^|\s)border(?:\s|$)/)
+
+  const manageTab = dialog.getByRole('tab', { name: 'Manage copies' })
+  await manageTab.click()
+  await expect(manageTab).toHaveAttribute('aria-selected', 'true')
+  await expect(dialog.getByRole('region', { name: 'Found in' })).toHaveCount(0)
+  await expect(dialog.getByText('Add another version')).toBeVisible()
+
+  await ownedTab.click()
+  await expect(ownedTab).toHaveAttribute('aria-selected', 'true')
+  await dialog.getByRole('link', { name: `Open product: ${productName}` }).click()
+
+  await expect(page).toHaveURL('/products?productId=71')
+  await expect(page.getByRole('dialog')).toContainText(productName)
+})
+
+test('Card Search owned copies show their linked product and open its cards panel', async ({ page }) => {
+  const productName = 'Scarlet & Violet Booster Box'
+  const source = {
+    product_card_id: 701,
+    product_id: 71,
+    product_name: productName,
+    product_type: 'Booster Box',
+    purchase_date: '2026-05-30',
+    active_quantity: 2,
+    initial_quantity: 2,
+  }
+  const product = {
+    id: 71,
+    product_name: productName,
+    product_type: 'Booster Box',
+    purchase_price: 100,
+    purchase_date: '2026-05-30',
+    lifecycle_status: 'opened',
+    product_cards: [],
+    ledger_entries: [],
+  }
+  const ownedItem = {
+    id: 1,
+    quantity: 3,
+    condition: 'NM',
+    variant: 'Normal',
+    printing_details: [],
+    lang: 'en',
+    purchase_price: 2,
+    product_sources: [source],
+  }
+  await page.route('**/api/cards/search?*', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      data: [{
+        ...collection[0].card,
+        owned: true,
+        owned_quantity: ownedItem.quantity,
+        owned_items: [ownedItem],
+      }],
+      total_count: 1,
+      page: 1,
+      page_size: 20,
+    }),
+  }))
+  await page.route('**/api/products/**', route => {
+    const url = new URL(route.request().url())
+    if (url.pathname === '/api/products/') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify([product]),
+      })
+    }
+    return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({}) })
+  })
+
+  await page.goto('/search?q=Visual')
+  await page.getByRole('button', { name: /^Visual card 1/ }).press('Enter')
+  const dialog = page.getByRole('dialog')
+  const ownedTab = dialog.getByRole('tab', { name: 'Owned copies' })
+  await ownedTab.click()
+  await expect(ownedTab).toHaveAttribute('aria-selected', 'true')
+  await expect(dialog.getByText(productName, { exact: true })).toBeVisible()
+  const sourceList = dialog.getByRole('region', { name: 'Found in' })
+  await expect(sourceList).toHaveClass(/rounded-xl/)
+  await expect(sourceList).toHaveClass(/border-border/)
+  await expect(sourceList).toHaveClass(/bg-bg-card/)
+  await expect(sourceList.locator('li').first()).not.toHaveClass(/rounded|border|bg-/)
+  const ownershipSummary = dialog.getByText(/Already in collection/).locator('..')
+  await expect(ownershipSummary).not.toHaveClass(/bg-green/)
+  await expect(ownershipSummary).not.toHaveClass(/border-green/)
+  const ownedCopyRow = dialog.getByRole('spinbutton', { name: 'Quantity' }).locator('..')
+  await expect(ownedCopyRow).not.toHaveClass(/bg-bg-card/)
+  await expect(ownedCopyRow).not.toHaveClass(/(?:^|\s)border(?:\s|$)/)
+
+  await dialog.getByRole('link', { name: `Open product: ${productName}` }).click()
+
+  await expect(page).toHaveURL('/products?productId=71')
+  await expect(page.getByRole('dialog')).toContainText(productName)
+})
+
+test('Card Search keeps a product link in linked-copy conflict errors', async ({ page }) => {
+  const productName = 'Scarlet & Violet Booster Box'
+  const source = {
+    product_card_id: 701,
+    product_id: 71,
+    product_name: productName,
+    product_type: 'Booster Box',
+    purchase_date: '2026-05-30',
+    active_quantity: 2,
+    initial_quantity: 2,
+  }
+  const ownedItem = {
+    id: 1,
+    quantity: 3,
+    condition: 'NM',
+    variant: 'Normal',
+    printing_details: [],
+    lang: 'en',
+    purchase_price: 2,
+    product_sources: [source],
+  }
+  const message = 'Collection quantity cannot be lower than 2 active product-linked copies.'
+  await page.route('**/api/cards/search?*', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({
+      data: [{
+        ...collection[0].card,
+        owned: true,
+        owned_quantity: ownedItem.quantity,
+        owned_items: [ownedItem],
+      }],
+      total_count: 1,
+      page: 1,
+      page_size: 20,
+    }),
+  }))
+  await page.route('**/api/collection/1', route => route.fulfill({
+    status: 409,
+    contentType: 'application/json',
+    body: JSON.stringify({ detail: {
+      code: 'collection_product_link_conflict',
+      message,
+      product_sources: [source],
+    } }),
+  }))
+
+  await page.goto('/search?q=Visual')
+  await page.getByRole('button', { name: /^Visual card 1/ }).press('Enter')
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('tab', { name: 'Owned copies' }).click()
+  const quantityInput = dialog.getByRole('spinbutton', { name: 'Quantity' })
+  await quantityInput.fill('1')
+  await quantityInput.press('Tab')
+
+  const alert = dialog.getByRole('alert')
+  await expect(alert).toContainText(message)
+  await expect(alert.getByRole('link', { name: `Open product: ${productName}` })).toBeVisible()
+  await expect(alert).toHaveClass(/rounded-lg/)
+  await expect(alert).toHaveClass(/border-brand-red/)
+  await expect(alert).toHaveClass(/bg-brand-red/)
+  await expect(alert.locator('section')).toHaveCount(0)
+})
+
+test('Collection editor keeps a product link in linked-copy conflict errors', async ({ page }) => {
+  const productName = 'Scarlet & Violet Booster Box'
+  const source = {
+    product_card_id: 701,
+    product_id: 71,
+    product_name: productName,
+    product_type: 'Booster Box',
+    purchase_date: '2026-05-30',
+    active_quantity: 2,
+    initial_quantity: 2,
+  }
+  const message = 'Collection quantity cannot be lower than 2 active product-linked copies.'
+  await page.route('**/api/collection/', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify(collection.map(item => item.id === 1
+      ? { ...item, product_sources: [source] }
+      : item)),
+  }))
+  await page.route('**/api/collection/1', route => route.fulfill({
+    status: 409,
+    contentType: 'application/json',
+    body: JSON.stringify({ detail: {
+      code: 'collection_product_link_conflict',
+      message,
+      product_sources: [source],
+    } }),
+  }))
+
+  await page.goto('/collection')
+  await page.getByRole('button', { name: /Visual card 1/ }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.locator('input[type="number"]').first().fill('1')
+  await dialog.getByRole('button', { name: 'Save', exact: true }).click()
+
+  const alert = dialog.getByRole('alert')
+  await expect(alert).toContainText(message)
+  await expect(alert.getByRole('link', { name: `Open product: ${productName}` })).toBeVisible()
+})
+
+test('currency changes do not display prices using the previous exchange rate', async ({ page }) => {
+  const baseSettings = {
+    language: 'en',
+    price_primary: 'trend',
+    price_display: '["trend","avg","avg1","avg7","avg30","low"]',
+    tcgdex_sync_languages: 'en,de',
+  }
+  let selectedCurrency = 'EUR'
+  let releaseGbpRate
+  let signalUsdRateReady
+  let signalGbpRateRequest
+  const gbpRateGate = new Promise(resolve => { releaseGbpRate = resolve })
+  const usdRateReady = new Promise(resolve => { signalUsdRateReady = resolve })
+  const gbpRateRequested = new Promise(resolve => { signalGbpRateRequest = resolve })
+  await page.route('**/api/settings/', async route => {
+    if (route.request().method() === 'PUT') {
+      selectedCurrency = route.request().postDataJSON().currency || selectedCurrency
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ...baseSettings, currency: selectedCurrency }),
+    })
+  })
+  await page.route('**/api/settings/scanner', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ provider: 'gemini', model: '', request_timeout_seconds: 60, providers: [] }),
+  }))
+  await page.route('**/api/settings/currencies', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ currencies: [
+      { code: 'EUR', name: 'Euro', symbol: '€' },
+      { code: 'USD', name: 'US Dollar', symbol: '$' },
+      { code: 'GBP', name: 'British Pound', symbol: '£' },
+    ] }),
+  }))
+  await page.route('**/api/settings/exchange-rate?*', async route => {
+    const url = new URL(route.request().url())
+    const from = url.searchParams.get('from')
+    const to = url.searchParams.get('to')
+    if (from === 'EUR' && to === 'GBP') {
+      signalGbpRateRequest()
+      await gbpRateGate
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ from, to, rate: 0.8 }) })
+      return
+    }
+    const rate = from === 'EUR' && to === 'USD' ? 1.25
+      : from === 'USD' && to === 'EUR' ? 0.8
+        : from === 'USD' && to === 'GBP' ? 0.64
+          : 1
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ from, to, rate }) })
+    if (from === 'EUR' && to === 'USD') signalUsdRateReady()
+  })
+  await page.route('**/api/wishlist/', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify([{
+      id: 91,
+      card_id: collection[0].card_id,
+      quantity: 1,
+      price_alert_above: null,
+      price_alert_below: null,
+      created_at: '2026-09-14T12:00:00',
+      card: collection[0].card,
+    }]),
+  }))
+
+  await page.goto('/wishlist')
+  const navigate = async path => page.evaluate(nextPath => {
+    window.history.pushState({}, '', nextPath)
+    window.dispatchEvent(new PopStateEvent('popstate'))
+  }, path)
+  await navigate('/settings')
+  const currencySelect = page.locator('select').filter({ has: page.locator('option[value="USD"]') })
+  await currencySelect.selectOption('USD')
+  await expect.poll(() => selectedCurrency).toBe('USD')
+  await usdRateReady
+  await navigate('/wishlist')
+  await expect(page.getByText('$6.25', { exact: true }).filter({ visible: true }).first()).toBeVisible()
+
+  await navigate('/settings')
+  await page.locator('select').filter({ has: page.locator('option[value="GBP"]') }).selectOption('GBP')
+  await expect.poll(() => selectedCurrency).toBe('GBP')
+  await gbpRateRequested
+  await navigate('/wishlist')
+  await expect(page.getByText('Unavailable (GBP)', { exact: true }).filter({ visible: true }).first()).toBeVisible()
+
+  releaseGbpRate()
+  await expect(page.getByText('£4.00', { exact: true }).filter({ visible: true }).first()).toBeVisible()
+})
+
+test('wishlist alert thresholds wait for selected currency settings before enabling conversion', async ({ page }) => {
+  let resolveSettings
+  const settingsGate = new Promise(resolve => { resolveSettings = resolve })
+  await page.route('**/api/settings/', async route => {
+    await settingsGate
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        language: 'en',
+        price_primary: 'trend',
+        price_display: '["trend","avg","avg1","avg7","avg30","low"]',
+        tcgdex_sync_languages: 'en,de',
+        currency: 'USD',
+      }),
+    })
+  })
+  await page.route('**/api/settings/exchange-rate?*', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify({ from: 'EUR', to: 'USD', rate: 1.25, fallback: false }),
+  }))
+  await page.route('**/api/wishlist/', route => route.fulfill({
+    status: 200,
+    contentType: 'application/json',
+    body: JSON.stringify([{
+      id: 91,
+      card_id: collection[0].card_id,
+      quantity: 2,
+      price_alert_above: 10,
+      price_alert_below: 8,
+      created_at: '2026-09-14T12:00:00',
+      card: collection[0].card,
+    }]),
+  }))
+  await page.goto('/wishlist')
+  await page.getByRole('button', { name: /Visual card 1/ }).click()
+
+  const dialog = page.getByRole('dialog')
+  const above = dialog.locator('input[placeholder="↑ Alert above"]')
+  const below = dialog.locator('input[placeholder="↓ Alert below"]')
+  const save = above.locator('xpath=../..').getByRole('button').first()
+  await expect(above).toBeDisabled()
+  await expect(below).toBeDisabled()
+  await expect(save).toBeDisabled()
+
+  resolveSettings()
+  await expect(above).toBeEnabled()
+  await expect(above).toHaveValue('12.50')
+  await expect(below).toHaveValue('10.00')
+
+  await above.fill('15.00')
+  const updateRequest = page.waitForRequest(request => (
+    request.url().includes('/api/wishlist/91') && request.method() === 'PUT'
+  ))
+  await save.click()
+  const request = await updateRequest
+  expect(request.postDataJSON()).toMatchObject({
+    price_alert_above: 12,
+    price_alert_below: 8,
+  })
 })
 
 test('Wishlist price tabs reuse the complete shared card price details', async ({ page }) => {
@@ -538,6 +1299,9 @@ test('real Analytics duplicate list stays visually aligned with Collection', asy
   await page.goto('/analytics')
   await expect(page.getByRole('heading', { name: 'Analytics' })).toBeVisible()
   await expectVisibleArtwork(page)
+  const views = page.getByRole('group', { name: 'Duplicate view', exact: true })
+  await expect(views.getByRole('button', { name: 'By card', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await expect(views.getByRole('button', { name: 'By Pokémon', exact: true })).toHaveAttribute('aria-pressed', 'false')
   await expect(page.locator('main')).toHaveScreenshot('analytics-duplicates.png')
 })
 
@@ -821,9 +1585,11 @@ test('Deck editor filters the owned-card browser and requires an explicit add ac
   await expandDeckPicker(page)
 
   await page.getByLabel('Filter by card type').selectOption('Trainer')
-  await expect(page.getByRole('button', { name: 'Select Pikachu with a deliberately long aligned card name' })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Select Pikachu with a deliberately long aligned card name' })).toBeDisabled()
-  await expect(page.getByRole('button', { name: 'Select Visual card 1' })).toHaveCount(0)
+  const deckTrainer = page.getByRole('button', { name: 'Select Pikachu with a deliberately long aligned card name' })
+  // Planned decks allow adding another finish or more copies of an existing card.
+  await expect(deckTrainer).toBeVisible()
+  await expect(deckTrainer).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Select Visual card 1', exact: true })).toHaveCount(0)
 
   await page.getByLabel('Filter by card type').selectOption('Pokemon')
   await page.getByRole('button', { name: 'Select Visual card 4' }).click()
@@ -831,7 +1597,7 @@ test('Deck editor filters the owned-card browser and requires an explicit add ac
   const addRequest = page.waitForRequest(request => request.method() === 'POST' && request.url().endsWith('/api/decks/1/entries'))
   await page.getByRole('button', { name: 'Add (1)' }).click()
   await page.getByRole('dialog').getByRole('button', { name: 'Add' }).click()
-  expect((await addRequest).postDataJSON()).toEqual({ card_id: 'visual-card-4', required_quantity: 1 })
+  expect((await addRequest).postDataJSON()).toEqual({ card_id: 'visual-card-4', required_quantity: 1, variant: 'Normal' })
 })
 
 test('Deck picker preserves card proportions for a large scrollable collection', async ({ page }) => {
@@ -848,16 +1614,19 @@ test('Deck picker preserves card proportions for a large scrollable collection',
   }))
   await page.goto('/decks/1')
   await expandDeckPicker(page)
+  const grid = page.getByTestId('card-list-picker-grid')
+  await expect(grid.locator('[data-window-item]').first()).toHaveAttribute('aria-setsize', '80')
+  await expect.poll(() => grid.locator('.unified-card-frame').count()).toBeLessThan(80)
+  await expect(page.getByRole('button', { name: 'Load more', exact: true })).toHaveCount(0)
   const firstArtwork = page.getByRole('button', { name: 'Select Bulk card 1', exact: true }).locator('..').locator('.unified-card-art')
-  const laterArtwork = page.getByRole('button', { name: 'Select Bulk card 25', exact: true }).locator('..').locator('.unified-card-art')
   await expect(firstArtwork).toBeVisible()
-  await expect(laterArtwork).toHaveCount(0)
-  await page.getByRole('button', { name: 'Load more' }).click()
-  await expect(laterArtwork).toBeVisible()
-  for (const artwork of [firstArtwork, laterArtwork]) {
-    const box = await artwork.boundingBox()
-    expect(box.height / box.width).toBeGreaterThan(1.3)
-  }
+  const firstBox = await firstArtwork.boundingBox()
+  expect(firstBox.height / firstBox.width).toBeGreaterThan(1.3)
+  await grid.evaluate(element => { element.parentElement.scrollTop = element.parentElement.scrollHeight })
+  const lastArtwork = page.getByRole('button', { name: 'Select Bulk card 80', exact: true }).locator('..').locator('.unified-card-art')
+  await expect(lastArtwork).toBeVisible()
+  const lastBox = await lastArtwork.boundingBox()
+  expect(lastBox.height / lastBox.width).toBeGreaterThan(1.3)
 })
 
 
@@ -899,7 +1668,7 @@ test('shared Card List picker preserves failed Deck selections after a partial b
   await expect(page.getByLabel('Selected')).toHaveCount(1)
 })
 
-test('Planned Binder and Deck share the same 24-card incremental picker', async ({ page }) => {
+test('Planned Binder picker windows the full collection and selects its final card', async ({ page }) => {
   const largeCollection = Array.from({ length: 80 }, (_, index) => ({
     ...collection[index % collection.length],
     id: 2000 + index,
@@ -910,10 +1679,15 @@ test('Planned Binder and Deck share the same 24-card incremental picker', async 
 
   await page.goto('/binders/10')
   await page.getByRole('button', { name: 'Add cards' }).click()
-  await expect(page.getByTestId('card-list-picker-grid').locator('.unified-card-frame')).toHaveCount(24)
-  await expect(page.getByRole('button', { name: 'Select Shared card 25' })).toHaveCount(0)
-  await page.getByRole('button', { name: 'Load more' }).click()
-  await expect(page.getByRole('button', { name: 'Select Shared card 25' })).toBeVisible()
+  const grid = page.getByTestId('card-list-picker-grid')
+  await expect(grid.locator('[data-window-item]').first()).toHaveAttribute('aria-setsize', '80')
+  await expect.poll(() => grid.locator('.unified-card-frame').count()).toBeLessThan(80)
+  await expect(page.getByRole('button', { name: 'Load more', exact: true })).toHaveCount(0)
+  await grid.evaluate(element => { element.parentElement.scrollTop = element.parentElement.scrollHeight })
+  const finalCard = page.getByRole('button', { name: 'Select Shared card 80', exact: true })
+  await expect(finalCard).toBeVisible()
+  await finalCard.click()
+  await expect(page.getByRole('button', { name: 'Add (1)', exact: true })).toBeVisible()
 })
 
 test('shared picker keeps exact physical Binder copies independently selectable', async ({ page }) => {

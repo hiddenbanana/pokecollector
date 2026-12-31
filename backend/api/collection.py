@@ -1,4 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query, Response
+from schemas import BulkRemoveRequest, BulkRemoveResponse, ReleaseAssignmentsRequest
+from services.collection_removal_conflicts import removal_conflicts, release_confirmed_assignments, owned_items
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, File, Query, Request, Response
+from fastapi.encoders import jsonable_encoder
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session, joinedload, selectinload
 from typing import List, Optional
@@ -6,15 +9,18 @@ from api.auth import get_current_user
 from database import get_db
 from models import (
     Binder, BinderCard, CollectionItem, CollectionCardPhoto, Card,
-    PrintingDetailTag, ProductCard, ProductPurchase, Set, User,
+    PrintingDetailTag, ProductCard, Set, User,
 )
 from schemas import (
-    CollectionItemCreate, CollectionItemUpdate, CollectionItemResponse,
+    CollectionItemCreate, CollectionItemUpdate, CollectionItemResponse, CollectionOfflineManifestResponse,
     BulkCollectionAddRequest, BulkCollectionAddResponse,
     PrintingDetailTagCreate, PrintingDetailTagUpdate, PrintingDetailTagResponse,
 )
 from services import pokemon_api
+from services.card_artwork import warm_card_artwork
 from services.card_fallbacks import apply_cross_language_fallbacks, build_missing_language_card
+from services.card_upsert import update_existing_card
+from services.card_image_overrides import decorate_cards_with_overrides
 from services.card_numbers import card_number_matches
 from services.collection_photos import MAX_UPLOAD_BYTES, InvalidPhoto, normalize_photo
 from services.card_visibility import visible_any_card_filter, visible_card_filter
@@ -36,10 +42,20 @@ from services.printing_detail_tags import (
     printing_detail_keys,
 )
 from services.card_values import effective_market_price, normalize_price_field
+from services.idempotency import (
+    SCOPE_COLLECTION_ADD,
+    begin_idempotent,
+    fingerprint_json,
+    replay_response,
+)
+from services.product_sources import annotate_product_sources, product_sources_by_collection_item
 import datetime
 import csv
 import io
 import logging
+import hashlib
+import json
+from urllib.parse import quote
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
@@ -50,7 +66,6 @@ CSV_IMPORT_MAX_BYTES = 256 * 1024
 CSV_IMPORT_MAX_ROWS = 1000
 ALLOWED_CONDITIONS = {"Mint", "NM", "LP", "MP", "HP"}
 ALLOWED_VARIANTS = set(CANONICAL_VARIANTS)
-ALLOWED_LANGS = set(SUPPORTED_TCGDEX_LANGUAGES)
 
 
 def _normalize_collection_variant(variant: Optional[str]) -> str:
@@ -64,10 +79,10 @@ def _printing_detail_pairs_or_422(values) -> list[tuple[str, str]]:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
-def _resolve_printing_detail_tags(db: Session, current_user: User, values) -> list[PrintingDetailTag]:
+def _resolve_printing_detail_tags(db: Session, current_user: User, values, **identity) -> list[PrintingDetailTag]:
     pairs = _printing_detail_pairs_or_422(values)
     return get_or_create_printing_detail_tags(
-        db, current_user.id, [display_name for display_name, _normalized_name in pairs]
+        db, current_user.id, [display_name for display_name, _normalized_name in pairs], **identity
     )
 
 _SET_CODE_API_CACHE: Optional[dict[str, dict[str, List[dict]]]] = None
@@ -96,58 +111,9 @@ def _annotate_standard_legality(items: list[CollectionItem], legal_fingerprints:
     return items
 
 
-def _product_source_payload(product_card: ProductCard, product) -> dict:
-    return {
-        "product_card_id": product_card.id,
-        "product_id": product.id,
-        "product_name": product.product_name,
-        "product_type": product.product_type,
-        "purchase_date": product.purchase_date,
-        "active_quantity": int(product_card.active_quantity or 0),
-        "initial_quantity": int(product_card.initial_quantity or 0),
-        "linked_at": product_card.linked_at,
-    }
-
-
 def _chunks(values: list, size: int):
     for start in range(0, len(values), size):
         yield values[start:start + size]
-
-
-def _annotate_product_sources(db: Session, current_user: User, items: list[CollectionItem]) -> list[CollectionItem]:
-    for item in items:
-        item.product_sources = []
-
-    item_ids = [item.id for item in items if item.id is not None]
-    if not item_ids:
-        return items
-
-    sources_by_item_id: dict[int, list[dict]] = {}
-    for chunk in _chunks(item_ids, 500):
-        rows = db.query(ProductCard, ProductPurchase).join(
-            ProductPurchase,
-            ProductPurchase.id == ProductCard.product_id,
-        ).filter(
-            ProductCard.user_id == current_user.id,
-            ProductPurchase.user_id == current_user.id,
-            ProductCard.collection_item_id.in_(chunk),
-            ProductCard.active_quantity > 0,
-        ).order_by(
-            ProductPurchase.purchase_date.desc(),
-            ProductCard.linked_at.desc(),
-            ProductCard.id.desc(),
-        ).all()
-
-        for product_card, product in rows:
-            if product_card.collection_item_id is None:
-                continue
-            sources_by_item_id.setdefault(product_card.collection_item_id, []).append(
-                _product_source_payload(product_card, product)
-            )
-
-    for item in items:
-        item.product_sources = sources_by_item_id.get(item.id, [])
-    return items
 
 
 def _annotate_scan_photos(db: Session, current_user: User, items: list[CollectionItem]) -> list[CollectionItem]:
@@ -185,7 +151,8 @@ def _annotate_collection_items(db: Session, current_user: User, items: list[Coll
         item.available_quantity = max(int(item.quantity or 0) - allocated, 0)
     _annotate_standard_legality(items, _collection_standard_legal_fingerprints(db))
     _annotate_scan_photos(db, current_user, items)
-    return _annotate_product_sources(db, current_user, items)
+    decorate_cards_with_overrides(db, current_user.id, [item.card for item in items])
+    return annotate_product_sources(db, current_user, items)
 
 
 def _annotate_collection_item(db: Session, current_user: User, item: CollectionItem) -> CollectionItem:
@@ -197,6 +164,20 @@ def _active_product_link_quantity(db: Session, current_user: User, collection_it
         ProductCard.user_id == current_user.id,
         ProductCard.collection_item_id == collection_item_id,
     ).scalar() or 0)
+
+
+def _product_link_conflict_detail(
+    db: Session,
+    current_user: User,
+    collection_item_id: int,
+    message: str,
+) -> dict:
+    sources = product_sources_by_collection_item(db, current_user, [collection_item_id])
+    return {
+        "code": "collection_product_link_conflict",
+        "message": message,
+        "product_sources": jsonable_encoder(sources.get(collection_item_id, [])),
+    }
 
 
 def _ensure_set_exists_for_card(db: Session, parsed: dict, lang: str, card_data: Optional[dict] = None) -> None:
@@ -310,7 +291,8 @@ def _upsert_collection_item(
     """Stage one collection add and return its action and database row."""
     item_lang = _collection_item_language(item.card_id, item.lang)
     item_variant = _normalize_collection_variant(item.variant)
-    requested_tags = _resolve_printing_detail_tags(db, current_user, item.printing_details)
+    requested_tags = _resolve_printing_detail_tags(db, current_user, item.printing_details,
+        card_id=item.card_id, lang=item_lang, variant=item_variant)
     requested_tag_keys = printing_detail_keys(requested_tags)
 
     if item.card_id.startswith("custom-"):
@@ -374,6 +356,39 @@ def _add_collection_item(db: Session, current_user: User, item: CollectionItemCr
     if commit:
         db.commit()
     return status
+
+
+def _schedule_card_artwork_warm(
+    background: BackgroundTasks | None,
+    db: Session,
+    card_ids,
+) -> None:
+    """Queue best-effort artwork warming for catalogue cards.
+
+    Scheduling must never change the response: a lookup or task-queue failure
+    is logged and dropped. Custom cards are skipped here; the warmer also
+    refuses them. When no BackgroundTasks instance is supplied (direct calls
+    from tests or other code), nothing is scheduled.
+    """
+    if background is None or not card_ids:
+        return
+    try:
+        candidate_ids = {
+            card_id for card_id in card_ids
+            if card_id and not str(card_id).startswith("custom-")
+        }
+        if not candidate_ids:
+            return
+        catalogue_ids = {
+            row[0] for row in db.query(Card.id).filter(
+                Card.id.in_(candidate_ids),
+                or_(Card.is_custom.is_(None), Card.is_custom.is_(False)),
+            ).all()
+        }
+        for card_id in sorted(catalogue_ids):
+            background.add_task(warm_card_artwork, card_id)
+    except Exception:
+        logger.warning("Could not schedule card artwork warming", exc_info=True)
 
 
 def _get_api_sets_by_code(include_digital: bool = False) -> dict[str, List[dict]]:
@@ -469,9 +484,7 @@ def _find_card_by_code(db: Session, set_code: str, card_number: str, lang: str) 
                 parsed = apply_cross_language_fallbacks(db, parsed)
                 existing = db.query(Card).filter(Card.id == parsed["id"]).first()
                 if existing:
-                    for key, value in parsed.items():
-                        if key != "id":
-                            setattr(existing, key, value)
+                    update_existing_card(existing, parsed, partial=True)
                 else:
                     db.add(Card(**parsed))
             db.commit()
@@ -554,7 +567,21 @@ def get_user_collection(
         # binders and template browser.
         visible_card_filter(db, user_id, "all"),
     )
-    return _annotate_standard_legality(query.all(), _collection_standard_legal_fingerprints(db))
+    items = _annotate_standard_legality(query.all(), _collection_standard_legal_fingerprints(db))
+    # Personal artwork always belongs to the viewer, not the collection owner.
+    decorate_cards_with_overrides(db, current_user.id, [item.card for item in items])
+    if user_id == current_user.id:
+        return items
+    # Sharing another trainer's collection shares its card contents. What the
+    # owner paid for a card, and which products it came from, stay private.
+    # Build redacted responses instead of mutating the ORM rows: a later flush
+    # would otherwise write the redaction back into the owner's data.
+    return [
+        CollectionItemResponse.model_validate(item).model_copy(
+            update={"purchase_price": None, "product_sources": []}
+        )
+        for item in items
+    ]
 
 
 @router.get("/", response_model=List[CollectionItemResponse])
@@ -564,8 +591,10 @@ def get_collection(
     sort_by: Optional[str] = "added_at",
     order: Optional[str] = "desc",
     rule_text: Optional[str] = None,
+    printing_detail: Optional[str] = None,
+    printing_detail_status: Optional[str] = None,
 ):
-    """Get all collection items."""
+    """Get all collection items, including owner-scoped printing-detail filters."""
     query = db.query(CollectionItem).join(Card, Card.id == CollectionItem.card_id).options(
         joinedload(CollectionItem.card).joinedload(Card.set_ref)
     ).filter(
@@ -593,7 +622,117 @@ def get_collection(
         query = query.order_by(sort_col.asc())
 
     items = query.all()
+    if printing_detail:
+        key = _printing_detail_pairs_or_422([printing_detail])[0][1]
+        items = [item for item in items if key in printing_detail_keys(item.printing_detail_tags)]
+    if printing_detail_status not in (None, "", "custom", "unselected"):
+        raise HTTPException(status_code=422, detail="printing_detail_status must be custom or unselected")
+    if printing_detail_status == "custom":
+        items = [item for item in items if any(not tag.effect_key for tag in item.printing_detail_tags)]
+    elif printing_detail_status == "unselected":
+        items = [item for item in items if item.mapped_treatment_available
+                 and not any(tag.effect_key for tag in item.printing_detail_tags)]
     return _annotate_collection_items(db, current_user, items)
+
+
+@router.get("/by-species")
+def get_collection_by_species(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    price_field: str = "price_trend",
+    rule_text: Optional[str] = None,
+    language: str = "en",
+):
+    """Owner-scoped species groups; each collection row appears exactly once."""
+    from services.collection_species import collection_species
+    items = get_collection(current_user=current_user, db=db, rule_text=rule_text)
+    result = collection_species(items, price_field=normalize_price_field(price_field), language=language)
+    for group in [*result['groups'], result['other']]:
+        group['items'] = [CollectionItemResponse.model_validate(item).model_dump(mode='json') for item in group['items']]
+    return result
+
+
+@router.get("/unfiled-summary")
+def get_collection_unfiled_summary(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Copies in collection rows with no allocation to a physical Card List.
+
+    Matches the collection filter's "Not in a physical list" option: a row is
+    filed when at least one of its copies is assigned to a binder or Real Deck.
+    Planned binders and decks reserve nothing, so they never count as filing.
+    """
+    filed = (
+        db.query(BinderCard.id)
+        .join(Binder, Binder.id == BinderCard.binder_id)
+        .filter(
+            BinderCard.collection_item_id == CollectionItem.id,
+            Binder.user_id == current_user.id,
+            or_(
+                Binder.binder_type.in_(("collection", "physical_deck")),
+                Binder.binder_type.is_(None),
+            ),
+        )
+        .exists()
+    )
+    items, copies = (
+        db.query(
+            func.count(CollectionItem.id),
+            func.coalesce(func.sum(CollectionItem.quantity), 0),
+        )
+        .join(Card, Card.id == CollectionItem.card_id)
+        .filter(
+            CollectionItem.user_id == current_user.id,
+            visible_any_card_filter(db, current_user.id, "all"),
+            ~filed,
+        )
+        .one()
+    )
+    return {"items": int(items or 0), "copies": int(copies or 0)}
+
+
+@router.get("/offline-manifest", response_model=CollectionOfflineManifestResponse)
+def get_collection_offline_manifest(
+    response: Response,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Full owner-scoped snapshot and original artwork URLs for device downloads.
+
+    Private originals use the authenticated image proxy and account-scoped device
+    storage, never shared HTTP caches. Missing artwork is explicitly identified.
+    This read-only endpoint does not download anything onto the server or device.
+    """
+    items = get_collection(current_user=current_user, db=db, sort_by="added_at", order="desc", rule_text=None)
+    image_urls = set()
+    missing = set()
+    for item in items:
+        card = item.card
+        personal_url = getattr(card, 'custom_image_url_override', None)
+        personal_proxy = getattr(card, 'custom_image_proxy_url', None)
+        if card and not (card.images_small or card.images_large) and personal_url and personal_proxy:
+            image_urls.add(personal_proxy)
+            continue
+        # Include owned private artwork without exposing its upstream URL. The image
+        # endpoint still authorizes each download. A thumbnail alone is not an original.
+        if card and (card.images_large or (card.custom_image_url and not card.images_small)):
+            revision = hashlib.sha256(json.dumps(
+                [card.images_large, card.images_small, card.custom_image_url],
+                separators=(',', ':'),
+            ).encode()).hexdigest()[:16]
+            image_urls.add(f"/api/images/card/{quote(card.id, safe='')}/large?v={revision}")
+        else:
+            image_urls.add("/cardback.jpg")
+            missing.add(item.card_id)
+    response.headers["Cache-Control"] = "private, no-store"
+    return {
+        "version": 1,
+        "user_id": current_user.id,
+        "items": items,
+        "image_urls": sorted(image_urls),
+        "missing_artwork_card_ids": sorted(missing),
+    }
 
 
 @router.post("/", response_model=CollectionItemResponse)
@@ -601,12 +740,31 @@ def add_to_collection(
     item: CollectionItemCreate,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    request: Request = None,
+    background: BackgroundTasks = None,
 ):
     """Add a card to the collection, grouping only identical physical-copy details."""
+    idem = begin_idempotent(
+        db, current_user, request.headers if request is not None else None,
+        scope=SCOPE_COLLECTION_ADD,
+        fingerprint=fingerprint_json(SCOPE_COLLECTION_ADD, item.model_dump(mode="json")),
+    )
+    if idem.replay is not None:
+        return replay_response(idem.replay)
     _status, db_item = _upsert_collection_item(db, current_user, item)
+    if not idem.active:  # unchanged legacy behaviour
+        db.commit()
+        db.refresh(db_item)
+        _schedule_card_artwork_warm(background, db, [db_item.card_id])
+        return _annotate_collection_item(db, current_user, db_item)
+    db.flush()
+    body = jsonable_encoder(
+        CollectionItemResponse.model_validate(_annotate_collection_item(db, current_user, db_item))
+    )
+    idem.record(db, 200, body)
     db.commit()
-    db.refresh(db_item)
-    return _annotate_collection_item(db, current_user, db_item)
+    _schedule_card_artwork_warm(background, db, [db_item.card_id])
+    return body
 
 
 @router.post("/bulk-add", response_model=BulkCollectionAddResponse)
@@ -614,6 +772,7 @@ def bulk_add_to_collection(
     request: BulkCollectionAddRequest,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    background: BackgroundTasks = None,
 ):
     """Add multiple cards to the collection in a single request.
 
@@ -626,11 +785,14 @@ def bulk_add_to_collection(
     updated = 0
     failed = 0
     errors: List[str] = []
+    warmed_card_ids: set[str] = set()
 
     for item in request.items:
         try:
             status, _row = _upsert_collection_item(db, current_user, item)
+            card_id = _row.card_id
             db.commit()
+            warmed_card_ids.add(card_id)
             if status == "added":
                 added += 1
             else:
@@ -644,6 +806,7 @@ def bulk_add_to_collection(
             failed += 1
             errors.append(f"{item.card_id}: {str(exc)}")
 
+    _schedule_card_artwork_warm(background, db, warmed_card_ids)
     return BulkCollectionAddResponse(added=added, updated=updated, failed=failed, errors=errors)
 
 
@@ -652,6 +815,7 @@ async def import_collection_csv(
     file: UploadFile = File(...),
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    background: BackgroundTasks = None,
 ):
     """Import collection rows from a strict CSV format.
 
@@ -685,6 +849,7 @@ async def import_collection_csv(
     failed = 0
     errors: List[str] = []
     row_count = 0
+    warmed_card_ids: set[str] = set()
     validated_items: dict[tuple, CollectionItemCreate] = {}
 
     for row_number, row in enumerate(reader, start=2):
@@ -732,6 +897,7 @@ async def import_collection_csv(
     for item in validated_items.values():
         try:
             status = _add_collection_item(db, current_user, item, commit=False)
+            warmed_card_ids.add(item.card_id)
             if status == "added":
                 added += 1
             else:
@@ -749,6 +915,7 @@ async def import_collection_csv(
             return BulkCollectionAddResponse(added=0, updated=0, failed=failed, errors=errors)
 
     db.commit()
+    _schedule_card_artwork_warm(background, db, warmed_card_ids)
     return BulkCollectionAddResponse(added=added, updated=updated, failed=failed, errors=errors)
 
 
@@ -756,6 +923,8 @@ def _printing_detail_tag_response(tag: PrintingDetailTag, usage_count: int = 0) 
     return PrintingDetailTagResponse(
         id=tag.id,
         name=tag.name,
+        value=tag.value,
+        effect_key=tag.effect_key,
         usage_count=int(usage_count or 0),
         created_at=tag.created_at,
     )
@@ -771,6 +940,17 @@ def _printing_detail_tag_usage_count(tag: PrintingDetailTag) -> int:
             tag.trade_items,
         )
     )
+
+
+@router.get("/printing-detail-options")
+def get_printing_detail_options(
+    card_id: str,
+    lang: str = "en",
+    variant: str = "Normal",
+    current_user: User = Depends(get_current_user),
+):
+    from services.printing_treatments import treatment_options
+    return treatment_options(card_id, lang, variant, strict=True)
 
 
 @router.get("/printing-detail-tags", response_model=List[PrintingDetailTagResponse])
@@ -817,7 +997,12 @@ def update_printing_detail_tag(
     ).first()
     if not tag:
         raise HTTPException(status_code=404, detail="Printing detail tag not found")
+    if tag.effect_key:
+        raise HTTPException(status_code=422, detail="Predefined effect-mapped printing details cannot be renamed.")
     display_name, normalized_name = _printing_detail_pairs_or_422([payload.name])[0]
+    from services.printing_treatments import treatment_key
+    if treatment_key(display_name) is not None:
+        raise HTTPException(status_code=422, detail="Custom printing details cannot be converted by renaming.")
     normalized_key = printing_detail_normalized_key(normalized_name)
     collision = db.query(PrintingDetailTag.id).filter(
         PrintingDetailTag.user_id == current_user.id,
@@ -920,7 +1105,12 @@ def update_collection_item(
         if update_data["quantity"] < active_linked_quantity:
             raise HTTPException(
                 status_code=409,
-                detail=f"Collection quantity cannot be lower than {active_linked_quantity} active product-linked {'copy' if active_linked_quantity == 1 else 'copies'}. Sell or unlink {'that product card' if active_linked_quantity == 1 else 'those product cards'} first.",
+                detail=_product_link_conflict_detail(
+                    db,
+                    current_user,
+                    item.id,
+                    f"Collection quantity cannot be lower than {active_linked_quantity} active product-linked {'copy' if active_linked_quantity == 1 else 'copies'}. Sell or unlink {'that product card' if active_linked_quantity == 1 else 'those product cards'} first.",
+                ),
             )
         if update_data["quantity"] < allocated_quantity:
             raise HTTPException(
@@ -940,7 +1130,12 @@ def update_collection_item(
     if active_linked_quantity > 0 and protected_changes:
         raise HTTPException(
             status_code=409,
-            detail="This exact collection row is linked to a product. Unlink or sell the product-linked copies before changing variant, printing details, condition, language, or purchase price.",
+            detail=_product_link_conflict_detail(
+                db,
+                current_user,
+                item.id,
+                "This exact collection row is linked to a product. Unlink or sell the product-linked copies before changing variant, printing details, condition, language, or purchase price.",
+            ),
         )
 
     old_card_id = item.card_id
@@ -963,6 +1158,16 @@ def update_collection_item(
             synchronize_session=False,
         )
 
+    from services.printing_treatments import validate_treatments
+    try:
+        validate_treatments(
+            [name for name, _ in requested_tag_pairs] if requested_tag_pairs is not None
+            else [tag.value for tag in item.printing_detail_tags],
+            update_data.get("card_id", item.card_id), update_data.get("lang", item.lang),
+            update_data.get("variant", item.variant),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     for field, value in update_data.items():
         setattr(item, field, value)
     if requested_tag_pairs is not None:
@@ -970,6 +1175,7 @@ def update_collection_item(
             db,
             current_user.id,
             [display_name for display_name, _normalized_name in requested_tag_pairs],
+            card_id=item.card_id, lang=item.lang, variant=item.variant,
         )
 
     if item.card_id != old_card_id:
@@ -993,49 +1199,59 @@ def update_collection_item(
     return _annotate_collection_item(db, current_user, item)
 
 
+def _remove_collection_items(db: Session, current_user: User, item_ids: list[int]):
+    try:
+        lock_user_card_allocations(db, current_user.id)
+        items = owned_items(db, current_user, item_ids)
+        detail = removal_conflicts(db, current_user, items)
+        if detail:
+            raise HTTPException(status_code=409, detail=detail)
+        copies = sum(int(item.quantity or 0) for item in items)
+        card_ids = {item.card_id for item in items if item.card_id is not None}
+        for item in items:
+            db.delete(item)
+        db.flush()
+        remaining_card_ids = {card_id for card_id, in db.query(CollectionItem.card_id).filter(
+            CollectionItem.user_id == current_user.id, CollectionItem.card_id.in_(card_ids),
+        ).distinct().all()}
+        orphaned = card_ids - remaining_card_ids
+        if orphaned:
+            db.query(CollectionCardPhoto).filter(
+                CollectionCardPhoto.user_id == current_user.id,
+                CollectionCardPhoto.card_id.in_(orphaned),
+            ).delete(synchronize_session=False)
+        db.commit()
+        return {"removed_ids": item_ids, "removed_entries": len(item_ids), "removed_copies": copies}
+    except Exception:
+        db.rollback()
+        raise
+
+
+@router.post('/bulk-delete', response_model=BulkRemoveResponse)
+def bulk_remove_collection_items(
+    request: BulkRemoveRequest,
+    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    return _remove_collection_items(db, current_user, request.item_ids)
+
+
+@router.post('/release-assignments')
+def release_collection_assignments(
+    request: ReleaseAssignmentsRequest,
+    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    return release_confirmed_assignments(db, current_user, request)
+
+
 @router.delete("/{item_id}")
 def remove_from_collection(
     item_id: int,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Remove a card from collection."""
-    lock_user_card_allocations(db, current_user.id)
-    item = db.query(CollectionItem).filter(
-        CollectionItem.id == item_id,
-        CollectionItem.user_id == current_user.id,
-    ).with_for_update(of=CollectionItem).first()
-    if not item:
-        raise HTTPException(status_code=404, detail="Collection item not found")
-
-    active_linked_quantity = _active_product_link_quantity(db, current_user, item.id)
-    if active_linked_quantity > 0:
-        raise HTTPException(
-            status_code=409,
-            detail="This collection item is linked to a product. Sell or unlink the product card before removing it from the active collection.",
-        )
-
-    allocated_quantity = collection_item_allocated_quantity(db, current_user.id, item.id)
-    if allocated_quantity > 0:
-        raise HTTPException(
-            status_code=409,
-            detail=f"This collection item has {allocated_quantity} {'copy' if allocated_quantity == 1 else 'copies'} allocated to Card Lists. Release {'that copy' if allocated_quantity == 1 else 'those copies'} first.",
-        )
-
-    card_id = item.card_id
-    db.delete(item)
-    db.flush()
-    remaining = db.query(CollectionItem.id).filter(
-        CollectionItem.user_id == current_user.id,
-        CollectionItem.card_id == card_id,
-    ).first()
-    if not remaining:
-        db.query(CollectionCardPhoto).filter(
-            CollectionCardPhoto.user_id == current_user.id,
-            CollectionCardPhoto.card_id == card_id,
-        ).delete(synchronize_session=False)
-    db.commit()
+    _remove_collection_items(db, current_user, [item_id])
     return {"message": "Removed from collection"}
+
 
 
 @router.get("/{item_id}/photo")

@@ -20,7 +20,8 @@ async function waitForGallery(page) {
           image.addEventListener('error', resolve, { once: true })
         })))
   })
-  await expect(page.getByTestId('interaction-combinations').getByRole('button', { name: /retry/i })).toBeVisible()
+  await expect(page.getByTestId('image-error-state').locator('.unified-card-image-error')).toBeVisible()
+  await expect(page.getByTestId('image-error-state').getByRole('button', { name: /retry/i })).toHaveCount(0)
   await expect(page.locator('.unified-card-skeleton')).toHaveCount(0)
   await page.evaluate(() => window.scrollTo(0, 0))
 }
@@ -96,8 +97,26 @@ async function dispatchPinch(image) {
   })
 }
 
+test('forced-colors outline utility remains visible', async ({ page }) => {
+  await waitForGallery(page)
+  await page.emulateMedia({ forcedColors: 'active' })
+  const outline = await page.evaluate(() => {
+    const input = document.createElement('input')
+    input.classList.add(['outline', 'hidden'].join('-'))
+    input.style.position = 'fixed'
+    document.body.append(input)
+    input.focus()
+    const styles = getComputedStyle(input)
+    const result = { style: styles.outlineStyle, width: styles.outlineWidth }
+    input.remove()
+    return result
+  })
+  expect(outline).toEqual({ style: 'solid', width: '2px' })
+})
+
 test('shared card variants and states remain consistent', async ({ page }) => {
   await waitForGallery(page)
+  await expect(page.getByTestId('open-card-dialog')).toHaveCSS('cursor', 'pointer')
   await expect(page.getByTestId('binder-zero-state').locator('.unified-card-missing-overlay')).toHaveCount(1)
   await expect(page.getByTestId('binder-partial-state').locator('.unified-card-missing-overlay')).toHaveCount(0)
   await expect(page.getByTestId('carousel-state').locator('.lucide-sparkles')).toHaveCount(3)
@@ -145,24 +164,24 @@ test('card artwork zoom keeps interaction on the image and fits short screens', 
   expect(fittedBox.y + fittedBox.height).toBeLessThanOrEqual(375)
 
   await zoomDialog.getByRole('button', { name: 'Zoom in' }).click()
-  await expect.poll(() => image.evaluate(node => node.style.transform)).toContain('scale(1.75)')
+  await expect.poll(() => image.evaluate(node => node.closest('[data-holo-host]').style.transform)).toContain('scale(1.75)')
   await zoomDialog.getByRole('button', { name: 'Reset zoom' }).click()
-  await expect.poll(() => image.evaluate(node => node.style.transform)).toContain('scale(1)')
+  await expect.poll(() => image.evaluate(node => node.closest('[data-holo-host]').style.transform)).toContain('scale(1)')
 
   await image.hover()
   await page.mouse.wheel(0, -120)
-  await expect.poll(() => image.evaluate(node => node.style.transform)).not.toContain('scale(1)')
+  await expect.poll(() => image.evaluate(node => node.closest('[data-holo-host]').style.transform)).not.toContain('scale(1)')
   await zoomDialog.getByRole('button', { name: 'Reset zoom' }).click()
 
   if (testInfo.project.use.hasTouch) {
     await dispatchPinch(image)
-    await expect.poll(() => image.evaluate(node => node.style.transform)).toContain('scale(2)')
+    await expect.poll(() => image.evaluate(node => node.closest('[data-holo-host]').style.transform)).toContain('scale(2)')
     await zoomDialog.getByRole('button', { name: 'Reset zoom' }).click()
   }
 
   if (testInfo.project.use.hasTouch) await image.tap()
   else await image.click()
-  await expect.poll(() => image.evaluate(node => node.style.transform)).toContain('scale(2.5)')
+  await expect.poll(() => image.evaluate(node => node.closest('[data-holo-host]').style.transform)).toContain('scale(2.5)')
   await expect(image).toHaveCSS('cursor', 'grab')
 
   let box = await image.boundingBox()
@@ -177,7 +196,7 @@ test('card artwork zoom keeps interaction on the image and fits short screens', 
     await page.mouse.move(startX + 2, startY + 1)
     await page.mouse.up()
   }
-  await expect.poll(() => image.evaluate(node => node.style.transform)).toContain('scale(1)')
+  await expect.poll(() => image.evaluate(node => node.closest('[data-holo-host]').style.transform)).toContain('scale(1)')
 
   if (testInfo.project.use.hasTouch) await image.tap()
   else await image.click()
@@ -185,11 +204,11 @@ test('card artwork zoom keeps interaction on the image and fits short screens', 
   if (!box) throw new Error('Zoomed image is not rendered')
   startX = box.x + box.width / 2
   startY = box.y + box.height / 2
-  const transformBeforeDrag = await image.evaluate(node => node.style.transform)
+  const transformBeforeDrag = await image.evaluate(node => node.closest('[data-holo-host]').style.transform)
   if (testInfo.project.use.hasTouch) {
     await dispatchTouchDrag(image, 10, 8)
-    await expect.poll(() => image.evaluate(node => node.style.transform)).not.toBe(transformBeforeDrag)
-    await expect.poll(() => image.evaluate(node => node.style.transform)).toContain('scale(2.5)')
+    await expect.poll(() => image.evaluate(node => node.closest('[data-holo-host]').style.transform)).not.toBe(transformBeforeDrag)
+    await expect.poll(() => image.evaluate(node => node.closest('[data-holo-host]').style.transform)).toContain('scale(2.5)')
     box = await image.boundingBox()
     if (!box) throw new Error('Panned image is not rendered')
     startX = box.x + box.width / 2
@@ -201,8 +220,8 @@ test('card artwork zoom keeps interaction on the image and fits short screens', 
   await expect(image).toHaveCSS('cursor', 'grabbing')
   await page.mouse.up()
   await expect(image).toHaveCSS('cursor', 'grab')
-  await expect.poll(() => image.evaluate(node => node.style.transform)).not.toBe(transformBeforeDrag)
-  await expect.poll(() => image.evaluate(node => node.style.transform)).toContain('scale(2.5)')
+  await expect.poll(() => image.evaluate(node => node.closest('[data-holo-host]').style.transform)).not.toBe(transformBeforeDrag)
+  await expect.poll(() => image.evaluate(node => node.closest('[data-holo-host]').style.transform)).toContain('scale(2.5)')
   await expect(zoomDialog).toBeVisible()
 
   await page.keyboard.press('Escape')
@@ -221,7 +240,7 @@ test('card artwork zoom keeps interaction on the image and fits short screens', 
   await expect(cardDialog).toHaveCount(0)
 })
 
-test('failed dialog artwork keeps Retry valid and withholds zoom until recovery', async ({ page }) => {
+test('failed dialog artwork stays non-interactive and withholds zoom until central recovery', async ({ page }) => {
   await waitForGallery(page)
   const cardBackResponse = await page.request.get('/cardback.jpg')
   const cardBack = await cardBackResponse.body()
@@ -234,11 +253,15 @@ test('failed dialog artwork keeps Retry valid and withholds zoom until recovery'
   await page.getByTestId('open-card-dialog-error').evaluate(button => button.click())
 
   const cardDialog = page.getByRole('dialog', { name: 'Cinccino ex', exact: true })
-  const retry = cardDialog.getByRole('button', { name: /Retry.*artwork/i })
-  await expect(retry).toBeVisible()
+  await expect(cardDialog.locator('.unified-card-image-error')).toBeVisible()
+  await expect(cardDialog.getByRole('button', { name: /Retry.*artwork/i })).toHaveCount(0)
   await expect(cardDialog.getByRole('button', { name: /Zoom image/ })).toHaveCount(0)
 
-  await retry.click()
+  // Exercise the same shared action used by Sync center; the gallery has no app navigation.
+  await page.evaluate(async () => {
+    const { retryMissingArtwork } = await import('/src/utils/artworkRetry.js')
+    retryMissingArtwork()
+  })
   const zoomTrigger = cardDialog.getByRole('button', { name: /Zoom image/ })
   await expect(zoomTrigger).toBeVisible()
   await zoomTrigger.click()
@@ -270,11 +293,16 @@ test('shared card keyboard and touch paths activate the intended action', async 
   }
 })
 
-test('retry and selected markers preserve their intended pointer targets', async ({ page }, testInfo) => {
+test('missing artwork and selected markers preserve their intended pointer targets', async ({ page }, testInfo) => {
   await waitForGallery(page)
-  const retry = page.getByTestId('image-error-state').getByRole('button', { name: /retry/i })
-  await retry.click()
-  await expect(page.getByTestId('interaction-result')).toHaveCount(0)
+  const failedCard = page.getByTestId('image-error-state')
+  const placeholder = failedCard.locator('.unified-card-image-error')
+  await expect(placeholder).toHaveCSS('pointer-events', 'none')
+  await expect(failedCard.getByRole('button', { name: /retry/i })).toHaveCount(0)
+  const failedPrimary = failedCard.locator('.unified-card-primary-action')
+  if (testInfo.project.use.hasTouch) await failedPrimary.tap()
+  else await failedPrimary.click()
+  await expect(page.getByTestId('interaction-result')).toHaveText('details')
 
   const selectedCard = page.getByTestId('selected-card-state')
   const marker = selectedCard.locator('.unified-card-selection')
@@ -362,9 +390,13 @@ test('compact artwork prioritizes visible rows in a large list', async ({ page }
   const cardBackResponse = await page.request.get('/cardback.jpg')
   const cardBack = await cardBackResponse.body()
   let imageRequests = 0
+  let hiddenImageRequests = 0
 
   await page.route('**/api/images/card/**', async route => {
-    imageRequests += 1
+    const path = new URL(route.request().url()).pathname
+    // Measure this stress list, not unrelated artwork elsewhere in the gallery.
+    if (path.startsWith('/api/images/card/lazy-card-')) imageRequests += 1
+    if (path.startsWith('/api/images/card/lazy-hidden-card-')) hiddenImageRequests += 1
     await route.fulfill({ status: 200, contentType: 'image/jpeg', body: cardBack })
   })
 
@@ -380,6 +412,8 @@ test('compact artwork prioritizes visible rows in a large list', async ({ page }
   ))).toBe(true)
   await expect(firstArtwork.locator('.unified-card-skeleton')).toHaveCount(0)
   await expect(page.getByTestId('lazy-card-stress-hidden').locator('img')).toHaveCount(0)
+  expect(hiddenImageRequests).toBe(0)
+  expect(imageRequests).toBeGreaterThan(0)
   expect(imageRequests).toBeLessThan(40)
 
   const lastArtwork = stress.locator('.unified-card-compact-artwork').last()
@@ -387,6 +421,7 @@ test('compact artwork prioritizes visible rows in a large list', async ({ page }
   await expect.poll(async () => lastArtwork.locator('img').evaluate(image => (
     image.complete && image.naturalWidth > 0
   ))).toBe(true)
+  expect(hiddenImageRequests).toBe(0)
   expect(imageRequests).toBeLessThanOrEqual(80)
 })
 

@@ -21,7 +21,7 @@ import { useSettings } from '../contexts/SettingsContext'
 import { useAuth } from '../contexts/AuthContext'
 import { hasCatalogueImage, resolveCardImageUrl } from '../utils/imageUrl'
 
-const hasReferenceImage = (card) => Boolean(card?.custom_image_url) || hasCatalogueImage(card)
+const hasReferenceImage = (card) => Boolean(card?.custom_image_url || card?.custom_image_url_override) || hasCatalogueImage(card)
 
 // Personal photos are a fallback by default. A manually created card is no
 // exception: its only other artwork slot (image_url) needs a public HTTPS
@@ -108,7 +108,7 @@ export function OwnPhotoOverlayBadge({ t, className = 'h-6 w-6' }) {
     <span
       title={t('collection.ownPhoto')}
       className={clsx(
-        'absolute bottom-2 right-2 z-20 inline-flex items-center justify-center rounded-full border border-white/30 bg-bg/85 text-white shadow-lg backdrop-blur-sm',
+        'absolute bottom-2 right-2 z-20 inline-flex items-center justify-center rounded-full border border-white/30 bg-bg/85 text-white shadow-lg backdrop-blur-xs',
         className,
       )}
     >

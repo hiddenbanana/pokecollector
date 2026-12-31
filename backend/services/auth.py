@@ -3,12 +3,16 @@ import hashlib
 import hmac
 import logging
 import os
+import re
 import secrets
 import tempfile
 from datetime import datetime, timedelta
 
 import bcrypt
-from jose import JWTError, jwt
+from joserfc import jwt
+from joserfc.errors import InvalidClaimError
+from joserfc.jwk import OctKey
+from joserfc.jwt import JWTClaimsRegistry
 from sqlalchemy.orm import Session
 
 from models import User, UserSetting
@@ -108,23 +112,105 @@ def secret_fingerprint(namespace: str, material: str) -> str:
     return hmac.new(SECRET_KEY.encode(), scoped, hashlib.sha256).hexdigest()
 
 
+# bcrypt modular-crypt hashes: $2a$/$2b$/$2y$, two-digit cost, 53-character salt+digest.
+# This is a structural format check for policy decisions; it never proves that the
+# operator knows the password or that the hash verifies a particular value.
+_BCRYPT_HASH_RE = re.compile(r"^\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}$")
+
+
 def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
-def verify_password(plain_password: str, hashed_password: str) -> bool:
-    return bcrypt.checkpw(plain_password.encode("utf-8"), hashed_password.encode("utf-8"))
+def has_valid_password_hash(hashed_password: str | None) -> bool:
+    """True when a stored value is a syntactically valid bcrypt password hash."""
+    return bool(
+        isinstance(hashed_password, str) and _BCRYPT_HASH_RE.match(hashed_password)
+    )
+
+
+def verify_password(plain_password: str, hashed_password: str | None) -> bool:
+    """Verify a password, returning False for absent or malformed hashes.
+
+    SSO-only accounts store ``NULL`` and legacy rows can contain a malformed
+    value; neither may crash password login or password-change endpoints.
+    """
+    if not isinstance(plain_password, str) or not plain_password:
+        return False
+    if not isinstance(hashed_password, str) or not has_valid_password_hash(
+        hashed_password
+    ):
+        return False
+    try:
+        return bcrypt.checkpw(
+            plain_password.encode("utf-8"), hashed_password.encode("utf-8")
+        )
+    except (TypeError, ValueError):
+        return False
 
 
 def create_access_token(data: dict, expires_delta: timedelta = None) -> str:
     to_encode = data.copy()
     expire = datetime.utcnow() + (expires_delta or timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES))
     to_encode.update({"exp": expire})
-    return jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
+    return jwt.encode({"alg": ALGORITHM}, to_encode, OctKey.import_key(SECRET_KEY), algorithms=[ALGORITHM])
 
 
 def decode_token(token: str) -> dict:
-    return jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+    decoded = jwt.decode(token, OctKey.import_key(SECRET_KEY), algorithms=[ALGORITHM])
+    # Signature verification alone does not validate expiration or other claims.
+    JWTClaimsRegistry().validate(decoded.claims)
+    # Application sessions have no audience. Preserve the previous decoder's
+    # rejection of tokens addressed to another application.
+    if decoded.claims.get("aud") is not None:
+        raise InvalidClaimError("aud")
+    return decoded.claims
+
+
+INITIAL_ADMIN_PASSWORD_FILENAME = "initial_admin_password"
+
+
+def _auth_data_dir() -> str:
+    """Directory that holds authentication material (the JWT key lives here too).
+
+    ``AUTH_DIR`` lets a custom deployment relocate it; otherwise it follows the
+    JWT secret file, which defaults to ``<DATA_DIR>/auth``.
+    """
+    configured = (os.getenv("AUTH_DIR") or "").strip()
+    if configured:
+        return configured
+    return os.path.dirname(_default_secret_file()) or "."
+
+
+def _initial_admin_password_path() -> str:
+    return os.path.join(_auth_data_dir(), INITIAL_ADMIN_PASSWORD_FILENAME)
+
+
+def _write_initial_admin_password(password: str) -> str:
+    """Store a generated bootstrap password in a new mode-0600 file.
+
+    Uses an exclusive create, so an existing file is never overwritten. Raises
+    ``FileExistsError`` when the path already exists and ``OSError`` when the
+    directory or file cannot be written.
+    """
+    auth_dir = _auth_data_dir()
+    os.makedirs(auth_dir, mode=0o700, exist_ok=True)
+    path = _initial_admin_password_path()
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, f"{password}\n".encode("utf-8"))
+    finally:
+        os.close(fd)
+    return path
+
+
+def _log_generated_password_fallback() -> None:
+    """Explain recovery without disclosing the generated credential."""
+    logger.warning(
+        "The generated initial admin password could not be stored. Reset it with "
+        "`python -m scripts.set_admin_password` (use --username for a custom admin name)."
+    )
 
 
 def bootstrap_admin(db: Session):
@@ -133,14 +219,22 @@ def bootstrap_admin(db: Session):
         return
 
     username = os.getenv("ADMIN_USERNAME", "admin")
-    password = os.getenv("ADMIN_PASSWORD") or secrets.token_urlsafe(20)
-    log_credentials = os.getenv("ADMIN_BOOTSTRAP_LOG", "true").lower() != "false"
+    configured_password = os.getenv("ADMIN_PASSWORD") or None
+    generated_password = configured_password is None
+    password = configured_password or secrets.token_urlsafe(20)
+    # Passwords are never logged, regardless of the legacy ADMIN_BOOTSTRAP_LOG flag.
 
     admin = User(
         username=username,
         hashed_password=hash_password(password),
         role="admin",
         is_active=True,
+        # Bootstrap creates a password-capable account only in local/mixed mode
+        # (main.py never calls it for oidc-only). A configured password is the
+        # operator's choice; a generated one must be replaced at the first
+        # password login in multi-user mode. SSO-only accounts are provisioned
+        # separately with a NULL password and this flag false.
+        must_change_password=generated_password,
     )
     db.add(admin)
     db.commit()
@@ -167,8 +261,34 @@ def bootstrap_admin(db: Session):
         db.execute(text(f"UPDATE {table} SET user_id = :uid WHERE user_id IS NULL"), {"uid": admin.id})
     db.commit()
 
-    if log_credentials:
-        logger.info("Initial admin user created — username: %s", username)
-        logger.info("Initial admin password: %s", password)  # nosec — intentional, user can set ADMIN_PASSWORD env var instead
+    if generated_password:
+        password_path = _initial_admin_password_path()
+        try:
+            stored_path = _write_initial_admin_password(password)
+        except FileExistsError:
+            logger.warning(
+                "Generated initial admin password was not stored: %s already exists "
+                "and does not contain the password generated for this account; the "
+                "file was left untouched.",
+                password_path,
+            )
+            _log_generated_password_fallback()
+        except OSError as exc:
+            logger.warning(
+                "Could not store the generated initial admin password at %s: %s",
+                password_path,
+                exc,
+            )
+            _log_generated_password_fallback()
+        else:
+            logger.warning(
+                "Initial admin user %r created with a generated password. It is stored "
+                "in %s (mode 0600); read it, keep it safe, then delete the file.",
+                username,
+                stored_path,
+            )
     else:
-        logger.info("Initial admin user created (credentials suppressed)")
+        logger.info(
+            "Initial admin user %r created with the password from ADMIN_PASSWORD.",
+            username,
+        )

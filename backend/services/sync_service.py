@@ -10,7 +10,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
 from models import Card, Set, CollectionItem, WishlistItem, BinderCard, PriceHistory, SyncLog, PortfolioSnapshot, CustomCardMatch, User, UserSetting
-from services import pokemon_api, telegram
+from services import pokemon_api, push, telegram
 from services.card_fallbacks import apply_cross_language_fallbacks, build_missing_language_cards_for_set
 from services.card_metadata import enrich_missing_card_metadata
 from services.card_numbers import candidate_card_ids, number_matches_candidate
@@ -450,7 +450,7 @@ def _sync_set_card_catalogue(
                         set_log_id,
                     )
                     continue
-                upsert_card(db, parsed)
+                upsert_card(db, parsed, partial=True)
                 native_card_ids.add(card_id)
 
             # SessionLocal uses autoflush=False. Make native rows visible to the
@@ -482,7 +482,7 @@ def _sync_set_card_catalogue(
                             set_log_id,
                         )
                         continue
-                    upsert_card(db, parsed)
+                    upsert_card(db, parsed, partial=True)
                     fallback_card_ids.add(card_id)
 
             set_obj.updated_at = datetime.datetime.utcnow()
@@ -513,7 +513,7 @@ def _sync_set_card_catalogue(
                                 set_log_id,
                             )
                             continue
-                        upsert_card(db, parsed)
+                        upsert_card(db, parsed, partial=True)
                         fallback_card_ids.add(card_id)
                     set_obj.updated_at = datetime.datetime.utcnow()
                     result["sets_refreshed"] += 1
@@ -626,6 +626,10 @@ def check_wishlist_alerts(db: Session, updated_card_ids: list):
             telegram.send_price_alert(
                 card.name, current_price, threshold, alert_type, db=db, user_id=item.user_id
             )
+            try:
+                push.send_price_alert(db, item.user_id, card.name, current_price, threshold, alert_type)
+            except Exception:
+                logger.exception("Web push price alert failed for user %s", item.user_id)
             item.notified_at = now
 
     db.commit()
@@ -901,16 +905,17 @@ def _perform_full_sync_locked(db: Session) -> dict:
             catalogue_result["complete_sets_skipped"],
         )
 
-        # 2b. Set card lists only contain brief card data. Enrich a bounded
-        # batch with full card detail so global search filters can work on
-        # unowned catalogue cards without making every full sync unbounded.
+        # 2b. Brief set rows omit rich card metadata. Enrich missing rows first,
+        # then rotate complete rows through full detail on a 30-day cooldown.
+        # Both queues share one request limit so each full sync stays bounded.
         metadata_limit = _metadata_enrichment_limit(db)
         metadata_result = enrich_missing_card_metadata(db, limit=metadata_limit)
         if metadata_result["attempted"]:
             logger.info(
-                "Full sync metadata enrichment: attempted=%s updated=%s missing=%s failed=%s deferred=%s limit=%s",
+                "Full sync metadata enrichment: attempted=%s updated=%s refreshed=%s missing=%s failed=%s deferred=%s limit=%s",
                 metadata_result["attempted"],
                 metadata_result["updated"],
+                metadata_result.get("refreshed", 0),
                 metadata_result["missing"],
                 metadata_result["failed"],
                 metadata_result.get("deferred", 0),

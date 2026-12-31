@@ -1,8 +1,10 @@
 """Opt-in checks for queue behavior that SQLite cannot exercise."""
 
 import concurrent.futures
+import ast
 import datetime
 import os
+from pathlib import Path
 import threading
 import unittest
 import uuid
@@ -20,7 +22,6 @@ try:
         GeminiQuotaState,
         ScanJob,
         ScanJobItem,
-        ScanQueueUserState,
         User,
     )
     from services import gemini_rate_limit
@@ -39,10 +40,44 @@ POSTGRES_TEST_ENABLED = (
 
 
 @unittest.skipUnless(POSTGRES_TEST_ENABLED, "requires the isolated PostgreSQL queue test database")
+class ScanDestinationMigrationPostgresTests(unittest.TestCase):
+    def test_legacy_job_survives_repeat_migration_and_destination_deletion(self):
+        # Extract the exact production statements, not a second SQL definition.
+        tree = ast.parse((Path(__file__).parents[1] / "database.py").read_text())
+        statements = [node.value for node in ast.walk(tree) if isinstance(node, ast.Constant)
+                      and isinstance(node.value, str) and node.value.startswith((
+                          "ALTER TABLE scan_jobs ADD COLUMN IF NOT EXISTS binder_id ",
+                          "CREATE INDEX IF NOT EXISTS ix_scan_jobs_binder_id "))]
+        self.assertEqual(len(statements), 2)
+        schema = "scan_migration_" + uuid.uuid4().hex
+        engine = SessionLocal.kw["bind"]
+        with engine.begin() as conn:
+            conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+            try:
+                conn.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+                conn.execute(text("CREATE TABLE binders (id INTEGER PRIMARY KEY)"))
+                conn.execute(text("CREATE TABLE scan_jobs (id INTEGER PRIMARY KEY, status TEXT NOT NULL)"))
+                conn.execute(text("INSERT INTO scan_jobs VALUES (1, 'done')"))
+                for _ in range(2):
+                    for statement in statements:
+                        conn.execute(text(statement))
+                self.assertEqual(conn.execute(text("SELECT status, binder_id FROM scan_jobs")).one(),
+                                 ("done", None))
+                conn.execute(text("INSERT INTO binders VALUES (1)"))
+                conn.execute(text("UPDATE scan_jobs SET binder_id=1"))
+                conn.execute(text("DELETE FROM binders WHERE id=1"))
+                self.assertEqual(conn.execute(text("SELECT status, binder_id FROM scan_jobs")).one(),
+                                 ("done", None))
+            finally:
+                conn.execute(text("SET LOCAL search_path TO public"))
+                conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+
+
+@unittest.skipUnless(POSTGRES_TEST_ENABLED, "requires the isolated PostgreSQL queue test database")
 class ScanQueuePostgresTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        init_db()
+        init_db(enable_oidc_schema=True)
 
     def setUp(self):
         self.prefix = f"queue-pg-{uuid.uuid4().hex}"
@@ -137,7 +172,7 @@ class ScanQueuePostgresTests(unittest.TestCase):
 class AtomicScanResolvePostgresTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        init_db()
+        init_db(enable_oidc_schema=True)
 
     def setUp(self):
         self.prefix = f"atomic-resolve-{uuid.uuid4().hex}"
@@ -207,6 +242,81 @@ class AtomicScanResolvePostgresTests(unittest.TestCase):
         finally:
             db.close()
 
+    def test_distinct_scans_serialize_before_reading_existing_quantity(self):
+        from sqlalchemy import event
+        from api import scan_jobs
+
+        db = SessionLocal()
+        try:
+            first = db.get(ScanJobItem, self.item_id)
+            second = ScanJobItem(
+                job_id=self.job_id, user_id=self.user_id, position=1,
+                status="done", resolved=False, byte_size=0,
+                matches=list(first.matches),
+            )
+            db.add_all([second, CollectionItem(
+                user_id=self.user_id, card_id=f"{self.card_id}_en",
+                quantity=1, condition="NM", variant="Normal", lang="en",
+            )])
+            db.commit()
+            item_ids = [self.item_id, second.id]
+        finally:
+            db.close()
+
+        request = ResolveAndAddScanItemRequest(
+            confirmed_card_id=self.card_id, card_id=f"{self.card_id}_en",
+            quantity=1, condition="NM", variant="Normal", lang="en",
+        )
+        waiting = threading.Event()
+        count_lock = threading.Lock()
+        attempts = 0
+        engine = SessionLocal.kw["bind"]
+
+        def observe_lock(_conn, _cursor, statement, _params, _context, _many):
+            nonlocal attempts
+            if "SELECT users.id" in statement and "FOR UPDATE" in statement:
+                with count_lock:
+                    attempts += 1
+                    if attempts == 2:
+                        waiting.set()
+
+        def resolve(item_id):
+            session = SessionLocal()
+            try:
+                return scan_jobs.resolve_and_add_scan_job_item(
+                    self.job_id, item_id, request, session, session.get(User, self.user_id),
+                )
+            finally:
+                session.close()
+
+        blocker = SessionLocal()
+        blocker.execute(text("SELECT id FROM users WHERE id = :id FOR UPDATE"), {"id": self.user_id})
+        event.listen(engine, "before_cursor_execute", observe_lock)
+        try:
+            with patch("services.scan_trace.record_ground_truth", return_value=0), \
+                    concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                futures = [executor.submit(resolve, item_id) for item_id in item_ids]
+                try:
+                    reached_lock = waiting.wait(timeout=10)
+                finally:
+                    blocker.rollback()
+                results = [future.result(timeout=10) for future in futures]
+            self.assertTrue(reached_lock, "Both requests must reach the real allocation lock")
+            self.assertTrue(all(isinstance(result, dict) for result in results))
+        finally:
+            blocker.close()
+            event.remove(engine, "before_cursor_execute", observe_lock)
+        db = SessionLocal()
+        try:
+            self.assertEqual(db.query(CollectionItem).filter(
+                CollectionItem.user_id == self.user_id,
+            ).one().quantity, 3)
+            self.assertEqual(db.query(ScanJobItem).filter(
+                ScanJobItem.id.in_(item_ids), ScanJobItem.resolved.is_(True),
+            ).count(), 2)
+        finally:
+            db.close()
+
     def test_concurrent_add_and_resolve_increments_collection_once(self):
         from api import scan_jobs
 
@@ -268,7 +378,7 @@ class AtomicScanResolvePostgresTests(unittest.TestCase):
 class GeminiQuotaPostgresConcurrencyTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        init_db()
+        init_db(enable_oidc_schema=True)
 
     def setUp(self):
         self.api_key = f"quota-pg-{uuid.uuid4().hex}"

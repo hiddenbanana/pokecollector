@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 COMPLETED_SETTING_KEY = "pokedex_metadata_backfill_completed"
 REVISION_SETTING_KEY = "pokedex_metadata_backfill_revision"
 STATUS_SETTING_KEY = "pokedex_metadata_backfill_status"
-CURRENT_BACKFILL_REVISION = "form-entries-v1"
+CURRENT_BACKFILL_REVISION = "brief-card-sync-repair-v1"
 DEFAULT_BATCH_LIMIT = 5000
 DEFAULT_BATCH_DELAY_SECONDS = 0.5
 
@@ -116,15 +116,6 @@ def backfill_pokedex_entry_ids(db: Session, cards: list[Card] | None = None) -> 
     if updated:
         db.commit()
     return updated
-
-
-def mark_pokedex_metadata_backfill_incomplete(db: Session, *, reason: str) -> None:
-    _set_setting(db, COMPLETED_SETTING_KEY, "false")
-    _set_setting(
-        db,
-        STATUS_SETTING_KEY,
-        json.dumps({"status": "pending", "reason": reason, "updated_at": _now_iso()}),
-    )
 
 
 def mark_pokedex_metadata_backfill_complete(db: Session, *, result: dict | None = None) -> None:

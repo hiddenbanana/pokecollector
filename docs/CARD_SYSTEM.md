@@ -42,6 +42,8 @@ import {
 
 The components accept the existing card data and action props. They automatically provide the shared visual states when given values such as `selected`, `dimWhenUnowned`, `unavailableReason`, `onClick`, or `onSelect`.
 
+Planned binder and deck galleries opt into `completionFraction` (fulfilled copies divided by required copies). The shared artwork frame clamps this fraction to 0–1 and leaves the unfulfilled upper portion greyscale, so colour fills from the bottom. Once the image is ready, the feathered boundary animates from grey to the target over 800 ms; quantity changes continue smoothly from the current visual value in either direction. Reduced-motion preferences settle immediately. The persistent mask shrinks its feather at zero/full completion so no colour/grey remains at the wrong endpoint. Finish badges remain readable in colour, and numeric progress stays visible and updates immediately. Without a finite fraction, existing `dimWhenUnowned` behaviour is unchanged; catalogue screens and physical/public lists do not opt in.
+
 Card artwork inspection outside the scanner uses the shared
 `ImageZoomOverlay.jsx`. It opens from the established artwork affordance and
 supports pointer-centered zoom, drag/touch pan, and keyboard dismissal without
@@ -65,13 +67,37 @@ Use these points when implementing or reviewing any screen that presents cards:
   the shared legend nearby.
 - Missing cards in comparison contexts such as Set and Pokédex views keep the grey ownership overlay. Disabled cards show a reason instead of silently ignoring interaction.
 - Card names stay on one ellipsized line in aligned grids and compact rows. The set abbreviation/card number and price remain aligned when neighboring names have different lengths.
-- Missing artwork uses the Pokémon card back. Loading uses the shared skeleton; failed supplied artwork offers retry; compact lists prioritize visible images and defer distant rows.
+- Missing artwork uses the Pokémon card back. Loading uses the shared skeleton, except when the frame shows the large catalogue proxy and the card records a small scan: that small scan paints immediately and the large scan fades in over it. Failed supplied artwork offers retry; compact lists prioritize visible images and defer distant rows.
 - Compact rows show the complete artwork inside the standard compact frame. Collection, Analytics, Wishlist, trades, comparisons, rankings, binders, and optimizer rows should feel like the same family.
 - Price presentation uses the user's configured primary price and the shared
   variant-aware fallback rules. Feature pages may add contextual totals, but
   should not independently choose another field as the card's headline price.
 - Dialogs use the shared floating, content-sized frame on desktop and mobile. The close action stays at the top-right and tabs/actions remain centered and usable with keyboard and touch.
 - Specialist workflows may optimize speed and selection behavior, but scanner, binder, optimizer, trade, bulk-selection, and migration views keep the shared card identity and state language.
+
+## Possible pricing mismatches
+
+Shared price captions show a small amber indicator when different card numbers
+in one localized set share a Cardmarket product. Collection grids, grouped
+Pokémon views, list rows and search results use the same component. Card details
+place the explanation below the Cardmarket prices and before the product links,
+including the other card's name, number and rarity. Prices and links remain
+visible and unchanged; this is a possible mismatch, not a confirmed data error.
+
+`PricingWarningPrice` is available from the public card-system entry point for
+page-specific market-price cells. Activating it opens the shared read-only Prices
+dialog, without triggering a card's selection, add or edit action. Converted
+TCGPlayer fallback prices are not mislabeled as Cardmarket warnings. New copy is
+translated in English and German; other languages use the normal English fallback.
+
+Mounted tiles batch their checks through `POST /api/cards/pricing-warnings` in
+groups of at most 500, with a one-minute per-card query cache. The check starts
+with tile mounting rather than image completion. Public share pages do not call
+the authenticated endpoint. An unavailable check is not a verified price, and the
+feature adds no pop-ups or toasts automatically. The focused `pricing mismatch`
+browser cases in `card-pages.spec.js` exercise both desktop and mobile layouts,
+keyboard dismissal, full card-number readability, unchanged product URLs and the
+absence of collection writes.
 
 ## Component gallery
 
@@ -96,8 +122,17 @@ Do not force a genuinely different interaction into the wrong variant. A contrib
 
 Review should focus on whether the idea belongs in the shared system and whether existing consumers remain stable, not on discouraging the proposal.
 
+## Advanced Holo artwork geometry
+
+Approved Holo scans and registration masks use the same 600 × 825 coordinate system. `src/components/HoloGeometry.css` owns this ratio for full cards, compact cards, dialogs, the enlarged viewer and the generated public preview. Keep the image and mask on identical bounds; do not compensate for a differently shaped layout by cropping either layer. Ordinary cards retain their existing layout. Foil textures still move with pointer or device input, independently of the fixed registration mask. `HoloCoverage.css` is the shared coverage policy: retain each native profile’s mask/texture handling, disable fixed artwork-window clips, apply an unmasked effect across the full card, and clip effect layers only to the rounded physical outline. Do not reintroduce a common mask/glare replacement or an alternative Sunpillar shader.
+
+The preview build exports `collection-geometry.css` for the contribution and reviewer previews. Update the canonical source and regenerate rather than maintaining a second copy. The public preview adapter starts the existing shared phone-motion controller while an effect is mounted, respects reduced motion and disposes its subscription on close. This does not change the collection's motion sensitivity or calibration.
+
+Run `npx playwright test --config playwright.holo-geometry.config.js` from `frontend/` for desktop/mobile geometry regressions, and `node --test scripts/holo-preview-build.test.mjs` for the export/provenance contract. The browser fixtures use an explicit synthetic landmark image, not evidence of physical-card accuracy.
+
 ## Contributor checklist
 
+- Use `WindowedCardGrid` for new or changed card grids, including grouped checklists and artwork-led overview tiles. Lazy images and pagination alone do not bound mounted card controllers. Follow the [grid performance contract](FRONTEND.md#card-grid-performance) and explain any intentionally small, fixed-size exception in the pull request.
 - Identify the closest existing full-card, compact-row, ranking, selectable, comparison, stack, dialog, and legend patterns before starting.
 - Use shared components where they fit; explain intentional differences in the pull request.
 - Check real data combinations: owned/unowned, wishlist, multiple variants,
@@ -124,5 +159,6 @@ Maintainers and AI-assisted reviews should use this checklist for every pull req
 6. Test representative real pages on desktop and mobile. Use Chromium and WebKit/Safari for browser-facing loading or layout changes.
 7. If the design is genuinely new, help the contributor integrate it cleanly or promote it into a shared pattern instead of rejecting the idea.
 8. Rework inconsistent details before merge and update this guide when the accepted visual language changes.
+9. Confirm grid windowing is shared rather than reimplemented. Check mounted counts with a large result, the last item, full-data totals and selection, group headings, keyboard focus, open dialogs, responsive reflow, and unchanged Holo behaviour. Do not accept a shorter data array as a performance fix.
 
 Automated unit, translation, build, and visual-regression tests remain useful safety nets. The visual suite covers the component gallery plus representative real Collection and Analytics pages on desktop and mobile, with a dedicated WebKit large-list check. Visual consistency is ultimately a review responsibility rather than a code-enforced import restriction.

@@ -3,9 +3,10 @@ import { ChevronLeft, ChevronRight, Minus, Plus, Trash2 } from 'lucide-react'
 import { CardDialog } from '../card-system'
 import { CollectionCardDisplay } from '../CollectionCardImage'
 import PrintingDetailBadges from '../PrintingDetailBadges'
+import { FinishBadge } from '../CardStateIndicators'
 import { resolveCardImageUrl } from '../../utils/imageUrl'
 
-export default function DeckCardViewer({ entries, activeIndex, onClose, onPrevious, onNext, onQuantityChange, onRemove, pendingEntryIds, isRemoving, t, label, equivalentPrints = [], equivalentPrintsLoading = false, onSwitchPrint, isSwitchingPrint = false, isRealDeck = false }) {
+export default function DeckCardViewer({ entries, activeIndex, onSelectEntry, onClose, onPrevious, onNext, onQuantityChange, onRemove, pendingEntryIds, isRemoving, t, label, equivalentPrints = [], equivalentPrintsLoading = false, onSwitchPrint, isSwitchingPrint = false, isRealDeck = false }) {
   const entry = activeIndex === null ? null : entries[activeIndex]
   const [activeTab, setActiveTab] = useState('deck')
 
@@ -60,10 +61,21 @@ export default function DeckCardViewer({ entries, activeIndex, onClose, onPrevio
     >
       {activeTab === 'deck' && (
         <div className="space-y-3">
+          <div className="space-y-2">
+            {entries.filter(row => row.card_id === entry.card_id).map(row => <div key={row.id} data-finish-requirement={row.variant || 'any'} className="rounded-lg border border-border p-3">
+              <button type="button" className="btn-ghost mb-2 px-2 py-1" aria-label={row.variant || t('binderTypes.anyFinish')} aria-pressed={row.id === entry.id} onClick={() => onSelectEntry?.(row)}>
+                {row.variant ? <FinishBadge variant={row.variant} showQuantity={false} /> : null}
+                {row.variant || t('binderTypes.anyFinish')}
+              </button>
+              <dl className="grid grid-cols-3 gap-2 text-xs">
+                {[['required', row.required_quantity], ['owned', row.available_quantity ?? row.owned_quantity], ['missing', row.shortage || 0]].map(([key, value]) => <div key={key}><dt className="text-text-muted">{t(`binderTypes.${key}`)}</dt><dd className="font-bold">{value}</dd></div>)}
+              </dl>
+            </div>)}
+          </div>
           <div className="rounded-xl border border-border bg-bg-card p-3">
             <p className="mb-2 text-xs font-medium text-text-muted">{t('decks.quantity')}</p>
             <div className="flex items-center gap-2">
-              <div className="inline-flex items-center rounded-full border border-border bg-bg-surface p-1 shadow-sm">
+              <div className="inline-flex items-center rounded-full border border-border bg-bg-surface p-1 shadow-xs">
                 <button type="button" className="grid h-9 w-9 place-items-center rounded-full text-text-secondary transition-colors hover:bg-bg-elevated hover:text-text-primary disabled:opacity-30" disabled={entry.required_quantity <= 1} onClick={() => onQuantityChange?.(entry, -1)} aria-label={label('decks.decreaseQuantity', { name: entry.card?.name || entry.card_id })}><Minus size={16} /></button>
                 <span className="min-w-12 text-center text-base font-black text-text-primary" aria-live="polite">{entry.required_quantity}</span>
                 <button type="button" className="grid h-9 w-9 place-items-center rounded-full text-text-secondary transition-colors hover:bg-bg-elevated hover:text-text-primary disabled:opacity-30" disabled={entry.required_quantity >= 99} onClick={() => onQuantityChange?.(entry, 1)} aria-label={label('decks.increaseQuantity', { name: entry.card?.name || entry.card_id })}><Plus size={16} /></button>

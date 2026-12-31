@@ -247,6 +247,17 @@ class PokedexMetadataTests(unittest.TestCase):
         )
         self.assertEqual(classify_pokedex_entries("超級噴火龍Y ex", [6]), ["6:mega-y"])
 
+    def test_classifier_keeps_kana_voicing_marks_in_form_markers(self):
+        # ガラル, パルデア and メガ each carry a voicing mark. Losing it made every
+        # Japanese regional and Mega printing classify as the base form.
+        self.assertEqual(classify_pokedex_entries("ガラルヒヒダルマ", [555]), ["555:galar"])
+        self.assertEqual(classify_pokedex_entries("ガラルヤドン", [79]), ["79:galar"])
+        self.assertEqual(classify_pokedex_entries("パルデアウパー", [194]), ["194:paldea"])
+        self.assertEqual(classify_pokedex_entries("メガリザードンY", [6]), ["6:mega-y"])
+        # The Korean markers are spelled with precomposed syllables, so they
+        # only match once the name is returned in one normal form.
+        self.assertEqual(classify_pokedex_entries("가라르 히히달마", [555]), ["555:galar"])
+
     def test_classifier_uses_legacy_mega_artwork_overrides(self):
         self.assertEqual(
             classify_pokedex_entries("M Charizard EX", [6], tcg_card_id="xy2-69"),
@@ -434,6 +445,58 @@ class PokedexBackfillTests(unittest.TestCase):
 
         self.assertTrue(result["skipped"])
         enrich.assert_not_called()
+
+    def test_previous_completed_revision_reenriches_lost_pokedex_mapping(self):
+        card = Card(
+            id="sv05-078_en",
+            tcg_card_id="sv05-078",
+            name="Flutter Mane",
+            lang="en",
+            is_custom=False,
+            supertype="Pokemon",
+            dex_ids=None,
+            pokedex_entry_ids=None,
+            cardmarket_products=[],
+        )
+        self.db.add_all([
+            Setting(key=COMPLETED_SETTING_KEY, value="true"),
+            Setting(key=REVISION_SETTING_KEY, value="form-entries-v1"),
+            card,
+        ])
+        self.db.commit()
+
+        def enrich(db, cards, **_kwargs):
+            for row in cards:
+                row.dex_ids = [987]
+                row.pokedex_entry_ids = ["987"]
+                row.cardmarket_products = []
+                db.add(row)
+            db.commit()
+            return {
+                "attempted": len(cards),
+                "updated": len(cards),
+                "missing": 0,
+                "failed": 0,
+                "deferred": 0,
+                "ids": [row.id for row in cards],
+            }
+
+        with patch("services.pokedex_backfill.enrich_cards_metadata", side_effect=enrich) as metadata:
+            result = run_pokedex_metadata_backfill(
+                self.db,
+                batch_limit=10,
+                batch_delay_seconds=0,
+            )
+
+        self.db.refresh(card)
+        self.assertFalse(result["skipped"])
+        self.assertTrue(result["completed"])
+        self.assertEqual(result["attempted"], 1)
+        self.assertEqual(card.dex_ids, [987])
+        self.assertEqual(card.pokedex_entry_ids, ["987"])
+        self.assertEqual(metadata.call_count, 1)
+        revision = self.db.query(Setting).filter(Setting.key == REVISION_SETTING_KEY).one()
+        self.assertEqual(revision.value, CURRENT_BACKFILL_REVISION)
 
     def test_backfill_marks_complete_after_missing_rows_are_enriched(self):
         self.db.add(Card(

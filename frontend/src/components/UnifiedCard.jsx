@@ -1,21 +1,26 @@
 import clsx from 'clsx'
+import { PricingWarningPrefetch, PricingWarningPrice } from './card-system/PricingWarning'
 import { Check, Plus, X, ZoomIn } from 'lucide-react'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { useSettings } from '../contexts/SettingsContext'
 import { getCardVariantEffectClass } from '../utils/cardVariantEffect'
+import { getCardFallbackQuote } from '../utils/prices'
+import { resolveCardArtworkUnderlay } from '../utils/imageUrl'
 import CardImage from './CardImage'
+import HoloEffectOverlay from './HoloEffectOverlay'
 import FallbackBadges from './FallbackBadges'
 import CardStateIndicators from './CardStateIndicators'
 import ImageZoomOverlay from './ImageZoomOverlay'
 import { CARD_SYSTEM_TOKENS } from './card-system/tokens'
+import useArtworkCompletion from './card-system/useArtworkCompletion'
 
 export const FALLBACK_KIND_ORDER = ['data', 'price', 'image']
 
 const FALLBACK_COLORS = CARD_SYSTEM_TOKENS.border
 const NORMAL_BORDER = CARD_SYSTEM_TOKENS.border.default
 
-export function getCardFallbackKinds(card = {}) {
+export function getCardFallbackKinds(card = {}, priceField = 'price_trend') {
   const hasOfficialArtwork = Boolean(
     card.images_small
     || card.images_large
@@ -24,10 +29,11 @@ export function getCardFallbackKinds(card = {}) {
     || card.image,
   )
   const hasManualArtworkFallback = Boolean(card.has_custom_image_fallback)
-    || (Boolean(card.custom_image_url) && !hasOfficialArtwork)
+    || (Boolean(card.custom_image_url || card.custom_image_url_override) && !hasOfficialArtwork)
 
   return FALLBACK_KIND_ORDER.filter((kind) => (
     Boolean(card?.[`${kind}_source_lang`])
+    || (kind === 'price' && getCardFallbackQuote(card, priceField).source === 'tcgplayer')
     || (kind === 'image' && hasManualArtworkFallback)
   ))
 }
@@ -108,7 +114,9 @@ export function CardArtworkFrame({
   showStateIndicators = true,
   stateIndicatorProps = {},
   dimmed = false,
+  completionFraction,
   thumbnail = false,
+  holoMode = 'subtle',
   onLoadingChange,
   onImageStatusChange,
   overlay,
@@ -118,14 +126,29 @@ export function CardArtworkFrame({
   loading = 'lazy',
   viewportRef,
 }) {
-  const { t } = useSettings()
-  const kinds = getCardFallbackKinds(card)
+  const { t, pricePrimaryField } = useSettings()
+  const kinds = getCardFallbackKinds(card, pricePrimaryField)
   const label = fallbackAriaLabel(t, kinds)
   const resolvedActionLabel = actionLabel || [alt, label].filter(Boolean).join(' · ') || undefined
+  // Derived from the card rather than a caller prop, so every full-size frame
+  // that shows the catalogue large proxy gets the small-scan underlay for free.
+  // Compact/thumbnail frames keep a single image: they are small, often repeated
+  // in long lists, and a second request there costs more than it saves.
+  const underlayImage = thumbnail ? null : resolveCardArtworkUnderlay(card, image)
+  const progress = Number.isFinite(completionFraction)
+    ? Math.min(1, Math.max(0, completionFraction))
+    : undefined
+  const [readyImage, setReadyImage] = useState(null)
+  const progressMask = useArtworkCompletion(progress, readyImage === image)
+  const handleImageStatus = useCallback(status => {
+    if (status.loaded || status.failed) setReadyImage(image)
+    onImageStatusChange?.(status)
+  }, [image, onImageStatusChange])
 
   return (
     <div
       ref={viewportRef}
+      data-holo-host
       className={clsx(
         'unified-card-frame',
         interactive && 'unified-card-frame-interactive',
@@ -139,8 +162,8 @@ export function CardArtworkFrame({
       }}
       title={label}
     >
-      <div className="unified-card-action-layer">
-        <div className={clsx('unified-card-art', getCardVariantEffectClass(variantEffectSource))}>
+      <div className="unified-card-action-layer" data-holo-rotator>
+        <div data-holo-artwork data-completion-fraction={progress} className={clsx('unified-card-art', getCardVariantEffectClass(variantEffectSource))}>
           {showStateIndicators && (
             <CardStateIndicators
               card={card}
@@ -159,11 +182,23 @@ export function CardArtworkFrame({
             alt={alt}
             className={imageClassName}
             loading={loading}
+            underlaySrc={underlayImage}
             onLoadingChange={onLoadingChange}
-            onStatusChange={onImageStatusChange}
+            onStatusChange={handleImageStatus}
             compactError={thumbnail}
           />
-          {dimmed && <span className="unified-card-missing-overlay" aria-hidden />}
+          <HoloEffectOverlay
+            card={card}
+            imageUrl={image}
+            variantSource={variantEffectSource}
+            mode={holoMode}
+          />
+          {progress !== undefined ? (
+            <span ref={progressMask} className="unified-card-progress-grayscale" style={{
+              '--card-missing-boundary': '100%',
+              '--card-progress-feather': '0%',
+            }} aria-hidden />
+          ) : dimmed && <span className="unified-card-missing-overlay" aria-hidden />}
           {overlay}
           {unavailableReason && (
             <span className="unified-card-unavailable-reason">{unavailableReason}</span>
@@ -177,6 +212,7 @@ export function CardArtworkFrame({
             disabled={Boolean(unavailableReason)}
             aria-disabled={unavailableReason ? true : undefined}
             aria-label={resolvedActionLabel}
+            aria-pressed={onSelect ? selected : undefined}
           />
         )}
         {onAdd && !unavailableReason && (
@@ -324,7 +360,7 @@ export function UnifiedCardDialog({
   const setNumber = getCardSetNumber(card)
   const dialog = (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 backdrop-blur-sm sm:p-6"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-3 backdrop-blur-xs sm:p-6"
       onClick={onClose}
     >
       <div
@@ -344,7 +380,7 @@ export function UnifiedCardDialog({
           ref={resolvedCloseButtonRef}
           type="button"
           onClick={onClose}
-          className="absolute right-3 top-3 z-50 grid h-9 w-9 place-items-center rounded-full border border-white/15 bg-black/75 text-white shadow-lg transition-colors hover:bg-black focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-red"
+          className="absolute right-3 top-3 z-50 grid h-9 w-9 place-items-center rounded-full border border-white/15 bg-black/75 text-white shadow-lg transition-colors hover:bg-black focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-brand-red"
           aria-label={t('common.close')}
         >
           <X size={18} aria-hidden />
@@ -362,6 +398,7 @@ export function UnifiedCardDialog({
                   variantEffectSource={variantEffectSource}
                   showStateIndicators={false}
                   loading="eager"
+                  holoMode="interactive"
                   interactive={imageZoomReady}
                   onClick={() => setImageZoomOpen(true)}
                   onImageStatusChange={handleImageStatusChange}
@@ -385,7 +422,7 @@ export function UnifiedCardDialog({
                 {(setNumber || price) && (
                   <div className="mt-1.5 flex min-w-0 items-center justify-between gap-2">
                     <span className="truncate font-mono text-xs font-black text-brand-red">{setNumber}</span>
-                    {price && <span className="shrink-0 text-sm font-black text-green">{price}</span>}
+                    {price && <span className="shrink-0 text-sm font-black text-green"><PricingWarningPrice card={card} value={price} variant={typeof variantEffectSource === 'string' ? variantEffectSource : variantEffectSource?.variant} interactive={false} /></span>}
                   </div>
                 )}
                 {card.rarity && <p className="mt-1 text-xs text-text-muted">{card.rarity}</p>}
@@ -453,7 +490,7 @@ export function UnifiedCardDialog({
     <>
       {createPortal(dialog, document.body)}
       {imageZoomOpen && imageZoomSource && (
-        <ImageZoomOverlay src={imageZoomSource} alt={card.name} onClose={() => setImageZoomOpen(false)} />
+        <ImageZoomOverlay src={imageZoomSource} alt={card.name} holoCard={card} holoVariantSource={variantEffectSource} onClose={() => setImageZoomOpen(false)} />
       )}
     </>
   )
@@ -464,6 +501,7 @@ export function CardCaption({
   name = card?.name,
   setNumber = getCardSetNumber(card),
   price,
+  priceVariant,
   languageLabel,
   captionAccessory,
   captionDetail,
@@ -485,9 +523,9 @@ export function CardCaption({
             {captionAccessory && <span className="ml-auto flex shrink-0 items-center">{captionAccessory}</span>}
           </div>
           {(setNumber || price) && (
-            <div className="mt-1 flex h-4 min-w-0 items-center justify-between gap-2 overflow-hidden">
-              <span className="truncate font-mono text-[11px] font-bold text-brand-red">{setNumber}</span>
-              {price && <span className="shrink-0 text-xs font-extrabold text-green">{price}</span>}
+            <div className="pricing-card-summary mt-1 flex h-4 min-w-0 items-center justify-between">
+              <span className="pricing-card-number truncate font-mono font-bold text-brand-red">{setNumber}</span>
+              {price && <span className="shrink-0 text-xs font-extrabold text-green"><PricingWarningPrice card={card} value={price} variant={priceVariant} /></span>}
             </div>
           )}
           {captionDetail && (
@@ -519,6 +557,7 @@ export default function UnifiedCard({
   showStateIndicators = true,
   stateIndicatorProps,
   dimWhenUnowned = false,
+  completionFraction,
   overlay,
   compact = false,
   loading = 'lazy',
@@ -529,6 +568,7 @@ export default function UnifiedCard({
 
   return (
     <div ref={viewportRef} className={clsx('min-w-0', className)}>
+      {price && <PricingWarningPrefetch card={card} />}
       <CardArtworkFrame
         card={card}
         image={image}
@@ -544,6 +584,7 @@ export default function UnifiedCard({
         showStateIndicators={showStateIndicators}
         stateIndicatorProps={stateIndicatorProps}
         dimmed={shouldDimUnownedCard(card, dimWhenUnowned)}
+        completionFraction={completionFraction}
         onLoadingChange={setArtworkLoading}
         overlay={overlay}
         loading={loading}
@@ -552,6 +593,7 @@ export default function UnifiedCard({
         <CardCaption
           card={card}
           price={price}
+          priceVariant={typeof variantEffectSource === 'string' ? variantEffectSource : variantEffectSource?.variant}
           languageLabel={languageLabel}
           captionAccessory={captionAccessory}
           captionDetail={captionDetail}

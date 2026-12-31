@@ -1,3 +1,4 @@
+import WindowedCardGrid from './WindowedCardGrid'
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { createPortal } from 'react-dom'
 import { AlertTriangle, Camera, Check, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Loader2, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react'
@@ -5,6 +6,7 @@ import { fetchScanCandidateImage, fetchScanJobItemImage } from '../api/client'
 import CardImage from './CardImage'
 import { useDialogBehavior } from './ui/dialogBehavior'
 import { formatRetryCountdown } from '../utils/retryCountdown'
+import { getDefaultVariant } from '../utils/cardVariants'
 
 // Shared between the queue page (ScanQueue) and, previously, the capture
 // modal — the capture modal now has its own inline results grid and its own
@@ -80,6 +82,12 @@ export function useScanItemPhoto(jobId, item) {
 // figures sit side by side. A photo-only viewer can use considerably more
 // space because it has no comparison sibling.
 const COMPARISON_CARD_WIDTH = 'w-[min(76vw,24dvh,220px)] md:w-[min(30vw,44.286dvh,420px)]'
+// The review surface carries one extra action beneath the accept row (the
+// quick add). Rather than let that taller chrome push the pair into a scroll
+// on a phone, the figures give up just enough height to keep both visible —
+// which is the whole point of this view. The read-only comparison and the
+// photo-only viewer keep the roomier bound.
+const REVIEW_CARD_WIDTH = 'w-[min(76vw,22dvh,220px)] md:w-[min(30vw,44.286dvh,420px)]'
 const SOLO_CARD_WIDTH = 'w-[min(88vw,55dvh,560px)]'
 const CARD_FRAME = 'aspect-[5/7] w-full flex items-center justify-center rounded-xl'
 const CARD_IMAGE = 'h-full w-full object-cover rounded-xl'
@@ -247,14 +255,17 @@ const zoomStyle = ({ scale, x, y }) => scale === 1 ? undefined : {
 }
 
 export function CardZoomModal({
-  card, photoUrl, onClose, t, matches, index = 0, onIndex, onAccept, jobId, itemId,
+  card, photoUrl, onClose, t, matches, index = 0, onIndex, onAccept, onQuickAdd, quickAddPending = false,
+  quickAddLoading = false, quickAddVariant = getDefaultVariant(card),
+  jobId, itemId,
 }) {
   const canNavigate = Array.isArray(matches) && matches.length > 1 && onIndex
   const step = useCallback(delta => {
-    if (!canNavigate) return
+    // Stepping away mid-add would show a different card than the one being filed.
+    if (!canNavigate || quickAddPending) return
     // Wrap, so holding an arrow cycles rather than dead-ending on the last card.
     onIndex((index + delta + matches.length) % matches.length)
-  }, [canNavigate, index, matches, onIndex])
+  }, [canNavigate, quickAddPending, index, matches, onIndex])
 
   const { zoom, zoomAt, focusOn, panBy, reset } = useLinkedZoom()
   const zoomed = zoom.scale > 1
@@ -398,7 +409,9 @@ export function CardZoomModal({
   const retrySrc = full || (card?.image && retryAttempt > 0
     ? `${card.image}${card.image.includes('?') ? '&' : '?'}retry=${retryAttempt}`
     : card?.image)
-  const cardWidth = photoUrl && card ? COMPARISON_CARD_WIDTH : SOLO_CARD_WIDTH
+  const cardWidth = photoUrl && card
+    ? (onQuickAdd ? REVIEW_CARD_WIDTH : COMPARISON_CARD_WIDTH)
+    : SOLO_CARD_WIDTH
 
   if (!card && !photoUrl) return null
 
@@ -538,28 +551,65 @@ export function CardZoomModal({
 
       {/* Accept bar. stopPropagation because the overlay itself closes on
           click, and a mis-aimed tap next to Accept should not dismiss the
-          comparison. */}
-      {onAccept && card && (
-        <div className="flex flex-shrink-0 cursor-default items-center justify-center gap-3 pb-1"
+          comparison.
+
+          The row wraps rather than shrinks. Arrows plus Accept already fill a
+          phone's width, so a second action drops onto its own line instead of
+          squeezing the primary button or pushing an arrow out of reach. The
+          quick add is deliberately quiet — outlined on the dark overlay — so
+          it reads as "the same card, just without the details" rather than as
+          a second way to accept. */}
+      {card && (onAccept || onQuickAdd) && (
+        <div className="flex flex-shrink-0 cursor-default flex-wrap items-center justify-center gap-x-3 gap-y-1.5 pb-1"
           onClick={e => e.stopPropagation()}>
-          {canNavigate && (
-            <button type="button" onClick={() => step(-1)} aria-label={t('scanner.previousMatch')}
-              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white/10 transition-colors hover:bg-white/20">
-              <ChevronLeft size={20} className="text-white" />
-            </button>
+          <div className="flex items-center justify-center gap-3">
+            {canNavigate && (
+              <button type="button" onClick={() => step(-1)} aria-label={t('scanner.previousMatch')}
+                disabled={quickAddPending}
+                className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white/10 transition-colors hover:bg-white/20 disabled:cursor-default disabled:opacity-60">
+                <ChevronLeft size={20} className="text-white" />
+              </button>
+            )}
+            {onAccept && (
+              <button
+                type="button"
+                onClick={() => onAccept(card)}
+                disabled={quickAddPending}
+                className="flex cursor-pointer items-center gap-2 rounded-xl px-6 py-3 font-black text-white transition-all disabled:cursor-default disabled:opacity-60"
+                style={{ background: '#e3000b', boxShadow: '0 0 16px rgba(227,0,11,0.35)' }}
+              >
+                <Check size={18} />{t('scanner.acceptMatch')}
+              </button>
+            )}
+            {canNavigate && (
+              <button type="button" onClick={() => step(1)} aria-label={t('scanner.nextMatch')}
+                disabled={quickAddPending}
+                className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white/10 transition-colors hover:bg-white/20 disabled:cursor-default disabled:opacity-60">
+                <ChevronRight size={20} className="text-white" />
+              </button>
+            )}
+          </div>
+          {/* One tap, no add form: the reviewer has already said this is the
+              card, and only wants it counted. NM and the default finish are what
+              the add form would have offered anyway. On a wide screen the hairline
+              separates it from the stepper so the two read as different
+              kinds of action rather than one cluster. */}
+          {onQuickAdd && (
+            <span aria-hidden="true" className="hidden h-6 w-px self-center bg-white/15 md:block" />
           )}
-          <button
-            type="button"
-            onClick={() => onAccept(card)}
-            className="flex cursor-pointer items-center gap-2 rounded-xl px-6 py-3 font-black text-white transition-all"
-            style={{ background: '#e3000b', boxShadow: '0 0 16px rgba(227,0,11,0.35)' }}
-          >
-            <Check size={18} />{t('scanner.acceptMatch')}
-          </button>
-          {canNavigate && (
-            <button type="button" onClick={() => step(1)} aria-label={t('scanner.nextMatch')}
-              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full bg-white/10 transition-colors hover:bg-white/20">
-              <ChevronRight size={20} className="text-white" />
+          {onQuickAdd && (
+            <button
+              type="button"
+              onClick={() => onQuickAdd(card)}
+              disabled={quickAddPending || quickAddLoading}
+              aria-busy={quickAddPending || quickAddLoading || undefined}
+              title={t('scanner.quickAddHint')}
+              className="flex cursor-pointer items-center gap-1.5 rounded-xl border border-white/25 bg-white/[0.06] px-3.5 py-2 text-sm font-semibold text-white/90 transition-colors hover:border-white/40 hover:bg-white/15 disabled:cursor-default disabled:opacity-60"
+            >
+              {quickAddPending
+                ? <Loader2 size={15} className="animate-spin" aria-hidden />
+                : <Plus size={15} aria-hidden />}
+              {t('scanner.quickAdd').replace('{variant}', quickAddLoading ? '…' : quickAddVariant)}
             </button>
           )}
         </div>
@@ -611,14 +661,13 @@ export function usePrefetchMatchImages(matches) {
 }
 
 // ─── The candidate grid — the "which of these DB candidates is it" picker ──
-function CandidateGrid({ jobId, itemId, matches, onSelect, onZoom, t }) {
+function CandidateGrid({ matches, onSelect, onZoom, t }) {
   usePrefetchMatchImages(matches)
 
   if (!matches?.length) return null
 
   return (
-    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4">
-      {matches.map((match, matchIndex) => {
+    <WindowedCardGrid measureRows getKey={match => `${match.id}-${match.lang || match._lang || 'en'}`} className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4" items={matches} renderItem={(match, matchIndex) => {
         const language = match.lang || match._lang || 'en'
         const hdImage = match.image_hd || match.image?.replace('/low.webp', '/high.webp') || match.image
         return (
@@ -636,7 +685,7 @@ function CandidateGrid({ jobId, itemId, matches, onSelect, onZoom, t }) {
               onClick={() => onZoom(match, matchIndex)}
               aria-label={t('scanner.compareCandidate')}
               title={t('scanner.compareCandidate')}
-              className="relative aspect-[2.5/3.5] w-full overflow-hidden rounded-xl text-left ring-1 ring-white/5 transition-all duration-200 group-hover:ring-2 group-hover:ring-brand-red/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-red"
+              className="relative aspect-[2.5/3.5] w-full overflow-hidden rounded-xl text-left ring-1 ring-white/5 transition-all duration-200 group-hover:ring-2 group-hover:ring-brand-red/30 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-brand-red"
             >
               {match.image ? (
                 // CardImage, not a bare <img>: a candidate URL failing to load
@@ -682,7 +731,7 @@ function CandidateGrid({ jobId, itemId, matches, onSelect, onZoom, t }) {
                   onClick={() => onSelect(match)}
                   title={t('scanner.addToCollection')}
                   aria-label={t('scanner.addToCollection')}
-                  className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full transition-transform hover:scale-110 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-red"
+                  className="flex h-8 w-8 flex-shrink-0 items-center justify-center rounded-full transition-transform hover:scale-110 focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-brand-red"
                   style={{ background: '#e3000b', boxShadow: '0 0 12px rgba(227,0,11,0.5)' }}
                 >
                   <Plus size={15} className="text-white" />
@@ -691,8 +740,7 @@ function CandidateGrid({ jobId, itemId, matches, onSelect, onZoom, t }) {
             </div>
           </div>
         )
-      })}
-    </div>
+}} />
   )
 }
 
@@ -853,8 +901,6 @@ export function ScanItemPanel({ jobId, item, onAdd, onRetry, onDismiss, onReview
             {t('scanner.bestMatches')} ({item.matches.length})
           </p>
           <CandidateGrid
-            jobId={jobId}
-            itemId={item.id}
             matches={item.matches}
             onSelect={item.resolved ? undefined : match => onAdd(item, match)}
             onZoom={(match, matchIndex) => onReview(item, matchIndex)}

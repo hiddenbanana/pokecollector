@@ -1,8 +1,9 @@
 import { useState } from 'react'
+import BinderIcon from '../components/card-lists/BinderIcon'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { useNavigate } from 'react-router-dom'
-import { Plus, Trash2, Edit2, BookOpen, Star, Package, PackageCheck, Check, X, Library, Heart, Globe, Lock, Copy, Layers3 } from 'lucide-react'
-import { getBinders, createBinder, updateBinder, updateDeck, deleteBinder, getWishlist, getProfile } from '../api/client'
+import { Link, useNavigate } from 'react-router-dom'
+import { Plus, Trash2, Edit2, BookOpen, Star, Package, PackageCheck, Check, X, Library, Heart, Globe, Lock, Copy, Layers3, Inbox } from 'lucide-react'
+import { getBinders, createBinder, updateBinder, updateDeck, deleteBinder, getWishlist, getProfile, getCollectionUnfiledSummary } from '../api/client'
 import { useSettings } from '../contexts/SettingsContext'
 import { useConfirmDialog } from '../contexts/ConfirmDialogContext'
 import TabNav from '../components/TabNav'
@@ -184,6 +185,13 @@ export default function Binders() {
     queryFn: () => getBinders().then(r => r.data),
   })
 
+  // A count, not a list: "not in a list" is whichever collection rows no binder
+  // or Real Deck has allocated, so it is derived on every visit instead of stored.
+  const { data: unfiledSummary } = useQuery({
+    queryKey: ['collection-unfiled-summary'],
+    queryFn: getCollectionUnfiledSummary,
+  })
+
   const { data: wishlistItems = [] } = useQuery({
     queryKey: ['wishlist'],
     queryFn: () => getWishlist().then(r => r.data),
@@ -285,7 +293,7 @@ export default function Binders() {
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
           {[...Array(4)].map((_, i) => <div key={i} className="skeleton h-40 rounded-xl" />)}
         </div>
-      ) : binders.length === 0 && !creating ? (
+      ) : binders.length === 0 && !creating && !(unfiledSummary?.copies > 0) ? (
         <div className="card text-center py-20">
           <BookOpen size={48} className="mx-auto mb-4 text-text-muted" />
           <p className="text-text-muted">{t('binders.empty')}</p>
@@ -296,6 +304,27 @@ export default function Binders() {
         </div>
       ) : (
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-4 gap-4">
+          {unfiledSummary?.copies > 0 && (
+            <Link
+              to="/collection?list_membership=unfiled"
+              className="card relative block cursor-pointer border-dashed transition-colors hover:border-text-muted/50"
+              aria-label={`${t('binders.unfiledTitle')} — ${t('binders.unfiledHint')}`}
+            >
+              <div className="pt-2">
+                <Inbox size={32} className="mb-3 text-text-muted" />
+                <h3 className="mb-1 truncate text-sm font-semibold text-text-primary">{t('binders.unfiledTitle')}</h3>
+                <div className="mt-1.5">
+                  <span className="inline-flex items-center gap-1 rounded-full bg-bg-elevated px-2 py-0.5 text-[11px] font-medium text-text-muted">
+                    <Inbox size={11} /> {t('binders.unfiledBadge')}
+                  </span>
+                </div>
+                <p className="text-xs text-text-muted mt-1">{t('binders.unfiledHint')}</p>
+                <p className="text-sm text-text-secondary mt-2">
+                  {unfiledSummary.copies} {unfiledSummary.copies === 1 ? t('binders.card') : t('binders.cards')}
+                </p>
+              </div>
+            </Link>
+          )}
           {binders.map((binder) => {
             const isWishlist = binder.binder_type === 'wishlist'
             const isPlannedDeck = binder.binder_type === 'deck'
@@ -320,7 +349,7 @@ export default function Binders() {
                     <div className="absolute top-0 left-0 right-0 h-1 rounded-t-xl" style={{ backgroundColor: binder.color }} />
                     <div className="pt-2">
                       {binder.icon_pokemon_id ? (
-                        <img src={`${SPRITE_BASE_URL}/${binder.icon_pokemon_id}.gif`} alt="" className="max-h-10 max-w-10 object-contain mb-2 pixelated" loading="lazy" />
+                        <BinderIcon binder={binder} size={40} className="mb-2" />
                       ) : (
                         <TypeIcon size={32} className="mb-3" style={{ color: binder.color }} />
                       )}

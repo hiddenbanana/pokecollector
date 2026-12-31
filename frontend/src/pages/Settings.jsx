@@ -1,152 +1,35 @@
 import { useState, useRef, useEffect } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { formatDistanceToNow } from 'date-fns'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Crown, RefreshCw, Download, Upload, Plus, Pencil, Trash2, User, UserCheck, UserX, Zap, Copy } from 'lucide-react'
+import { Crown, RefreshCw, Download, Upload, Plus, Pencil, Trash2, User, UserCheck, UserX, Copy, Link2, ShieldCheck, Unlink } from 'lucide-react'
 import {
-  getSyncStatus, triggerSync, triggerAllPriceSync, rescheduleFullSync, reschedulePriceSync,
   downloadBackup, restoreBackup, exportCSV,
-  getSetting, setSetting, getTelegramStatus, saveSettings, setAuthMode,
+  getArtworkStatus, startArtworkRecheck,
+  getSetting, setSetting, getTelegramStatus, setAuthMode,
   getUsers, createUser, updateUser, deleteUser, changePassword, changeAvatar, changeUsername,
-  getContributors, getSupporters, getCustomMatches, downloadDebugLog,
+  getContributors, getSupporters, downloadDebugLog,
   getProfile, updateProfile, deleteScanDiagnostics,
   deleteAllCollectionCardPhotos,
+  getOidcIdentity, linkOidcIdentity, unlinkOidcIdentity,
 } from '../api/client'
 import api from '../api/client'
 import { useAuth } from '../contexts/AuthContext'
 import { useTheme } from '../hooks/useTheme'
 import { useSettings } from '../contexts/SettingsContext'
+import { useReleaseNotes } from '../contexts/ReleaseNotesContext'
 import { useConfirmDialog } from '../contexts/ConfirmDialogContext'
 import Modal from '../components/ui/Modal'
 import AvatarPicker from '../components/AvatarPicker'
 import ScannerSettingsCard from '../components/ScannerSettingsCard'
-import { formatDistanceToNow } from 'date-fns'
+import NotificationsCard from '../components/pwa/NotificationsCard'
+import { SectionHeader, SettingsCard, SettingsRow, Toggle, SelectControl } from '../components/ui/SettingsControls'
 import toast from 'react-hot-toast'
-import { TCGDEX_LANGUAGES, normalizeTcgdexLanguageCsv, tcgdexLanguageLabel } from '../utils/tcgdexLanguages'
 import { APP_LANGUAGES } from '../utils/appLanguages'
-import { invalidateCollectionPhotoState, invalidateTcgdexFilterLanguages } from '../utils/queryInvalidation'
-import { CURRENCIES, currencySymbol as currencySymbolFor } from '../utils/currency'
+import { currencyOptionsFor } from '../utils/currencyOptions'
+import { invalidateCollectionPhotoState } from '../utils/queryInvalidation'
+import { parseOidcIdentity, safeAuthorizationUrl } from '../utils/oidcAuth'
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
-
-function SectionHeader({ title }) {
-  return (
-    <p className="text-[10px] font-black uppercase tracking-[0.2em] text-text-muted px-1 mb-3">
-      {title}
-    </p>
-  )
-}
-
-function SettingsCard({ children }) {
-  return (
-    <div
-      className="rounded-2xl overflow-hidden"
-      style={{
-        background: 'rgba(255,255,255,0.04)',
-        border: '1px solid rgba(255,255,255,0.07)',
-      }}
-    >
-      {children}
-    </div>
-  )
-}
-
-function SettingsRow({ label, description, children, last }) {
-  return (
-    <div
-      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 sm:gap-4 px-4 py-3.5"
-      style={!last ? { borderBottom: '1px solid rgba(255,255,255,0.05)' } : {}}
-    >
-      <div className="flex-1 min-w-0">
-        <p className="text-sm font-semibold text-text-primary">{label}</p>
-        {description && (
-          <p className="text-xs text-text-muted mt-0.5" style={{overflowWrap:"anywhere"}}>{description}</p>
-        )}
-      </div>
-      <div className="flex-shrink-0 w-full sm:w-auto">{children}</div>
-    </div>
-  )
-}
-
-function Toggle({ value, onChange, label, disabled = false }) {
-  return (
-    <button
-      type="button"
-      onClick={() => onChange(!value)}
-      disabled={disabled}
-      className={`relative w-11 h-6 rounded-full transition-colors duration-200 ${
-        value ? 'bg-brand-red' : 'bg-bg-elevated border border-border'
-      } ${disabled ? 'cursor-not-allowed opacity-50' : ''}`}
-      aria-pressed={value}
-      aria-label={label}
-    >
-      <span
-        className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform duration-200 ${
-          value ? 'translate-x-5' : 'translate-x-0'
-        }`}
-      />
-    </button>
-  )
-}
-
-function SelectControl({ value, options, onChange }) {
-  return (
-    <select
-      value={value}
-      onChange={(e) => onChange(e.target.value)}
-      className="select w-full max-w-full sm:w-auto text-xs font-semibold"
-    >
-      {options.map((opt) => (
-        <option key={opt.value} value={opt.value}>
-          {opt.label}
-        </option>
-      ))}
-    </select>
-  )
-}
-
-function TcgdexLanguageControl({ value, onChange, selectedLabel, fallbackNote }) {
-  const selected = new Set(normalizeTcgdexLanguageCsv(value).split(','))
-
-  const toggle = (lang) => {
-    const next = new Set(selected)
-    if (next.has(lang)) {
-      if (next.size === 1) return
-      next.delete(lang)
-    } else {
-      next.add(lang)
-    }
-    const normalized = TCGDEX_LANGUAGES
-      .map((language) => language.code)
-      .filter((code) => next.has(code))
-      .join(',')
-    onChange(normalized || 'en,de')
-  }
-
-  return (
-    <div className="space-y-2">
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
-        {TCGDEX_LANGUAGES.map((language) => (
-          <button
-            key={language.code}
-            type="button"
-            onClick={() => toggle(language.code)}
-            className={`px-2 py-1.5 rounded-lg text-xs font-semibold text-left transition-colors border ${
-              selected.has(language.code)
-                ? 'bg-brand-red text-white border-brand-red'
-                : 'bg-bg-card text-text-muted border-border hover:text-text-primary'
-            }`}
-            title={language.name}
-          >
-            {tcgdexLanguageLabel(language.code)}
-          </button>
-        ))}
-      </div>
-      <p className="text-[11px] text-text-muted leading-relaxed">
-        {selected.size} {selectedLabel}. {fallbackNote}
-      </p>
-    </div>
-  )
-}
 
 function ContributorsSection({ t }) {
   const { data: contributors = [], isLoading } = useQuery({
@@ -190,11 +73,17 @@ const SUPPORTER_CROWN_COLORS = {
   bronze: '#fb923c',
 }
 
+const CURRENCY_SYMBOLS = {
+  EUR: '€',
+  USD: '$',
+  GBP: '£',
+}
+
 function formatSupporterAmount(amountCents, currency = 'EUR') {
   const cents = typeof amountCents === 'bigint' ? amountCents : BigInt(amountCents || 0)
   const safeCurrency = currency || 'EUR'
   const formattedAmount = `${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
-  const symbol = currencySymbolFor(safeCurrency)
+  const symbol = CURRENCY_SYMBOLS[safeCurrency]
   if (symbol) return `${symbol}${formattedAmount}`
   return `${formattedAmount} ${safeCurrency}`
 }
@@ -371,20 +260,36 @@ function SupportersSection({ t }) {
 // ─── Main Page ────────────────────────────────────────────────────────────────
 
 export default function Settings() {
+  const { openReleaseNotes, available: releaseNotesAvailable } = useReleaseNotes()
   const fileInputRef = useRef(null)
   const [restoring, setRestoring] = useState(false)
   const [showAvatarPicker, setShowAvatarPicker] = useState(false)
   const [editingUsername, setEditingUsername] = useState(false)
   const [usernameInput, setUsernameInput] = useState('')
   const queryClient = useQueryClient()
-  const navigate = useNavigate()
-  const { user, updateCurrentUser, multiUser, modeLocked } = useAuth()
-  const { settings, updateSettings, t, pricePrimaryField, exchangeRate } = useSettings()
+  const { user, updateCurrentUser, multiUser, modeLocked, authMode, passwordLoginEnabled, oidcEnabled, oidcDisplayName } = useAuth()
+  const { settings, updateSettings, t, pricePrimaryField, currency: displayCurrency, exchangeRateReady, usdExchangeRateReady, exchangeRateStale, exchangeRateDate } = useSettings()
+  const { data: currencyMetadata, isError: currencyListError } = useQuery({
+    queryKey: ['currencies'],
+    queryFn: () => api.get('/settings/currencies').then(r => r.data),
+    staleTime: 24 * 60 * 60 * 1000,
+  })
+  const currencyList = currencyMetadata?.currencies || []
   const supportPageUrl = settings.language === 'de'
     ? 'https://pokecollector.romerg.de/de/#support'
     : 'https://pokecollector.romerg.de/#support'
   const confirmDialog = useConfirmDialog()
   const publicProfilesEnabled = settings.public_profiles_enabled === 'true'
+  // AUTH_MODE=mixed/oidc-only forces the login screen on, so the toggle is
+  // pinned by that variable too. Say which variable is responsible instead of
+  // always blaming USER_MODE.
+  const modeManagedByAuthMode = authMode !== 'local'
+  const modeToggleLocked = modeLocked || modeManagedByAuthMode
+  const multiUserModeDescription = modeManagedByAuthMode
+    ? t('settings.multiUserModeManaged')
+    : modeLocked
+      ? t('settings.multiUserModeLocked')
+      : t('settings.multiUserModeDesc')
   const { theme, setTheme, themes } = useTheme()
   const [activeTab, setActiveTab] = useState('general')
 
@@ -396,10 +301,10 @@ export default function Settings() {
   const [scanDiagnosticsDeleting, setScanDiagnosticsDeleting] = useState(false)
   const [geminiFallbackSaving, setGeminiFallbackSaving] = useState(false)
   const [cardPhotosDeleting, setCardPhotosDeleting] = useState(false)
-
-  // Recurring automatic full sync interval (days) and small price sync interval (minutes).
-  const [fullSyncIntervalDays, setFullSyncIntervalDays] = useState('5')
-  const [priceSyncIntervalMinutes, setPriceSyncIntervalMinutes] = useState('30')
+  const [sweepPhase, setSweepPhase] = useState('idle')
+  const [sweepError, setSweepError] = useState('')
+  const [sweepResult, setSweepResult] = useState(null)
+  const sweepRunIdRef = useRef(null)
 
   // Notification settings
   const [priceAlertsEnabled, setPriceAlertsEnabled] = useState(false)
@@ -408,6 +313,11 @@ export default function Settings() {
   // Changing authentication mode has immediate access consequences, so always warn first.
   const [multiUserModalMode, setMultiUserModalMode] = useState(null)
   const [multiUserSaving, setMultiUserSaving] = useState(false)
+
+  // Account linking uses the current password as a fresh re-authentication
+  // step; unlinking is deliberately a separate confirmation before the modal.
+  const [oidcDialog, setOidcDialog] = useState(null)
+  const [oidcPassword, setOidcPassword] = useState('')
 
   const applyMultiUserMode = async (val) => {
     try {
@@ -428,16 +338,6 @@ export default function Settings() {
   }
 
   // Load individual settings from backend
-  const { data: fullSyncIntervalData } = useQuery({
-    queryKey: ['setting', 'full_sync_interval_days'],
-    queryFn: () => getSetting('full_sync_interval_days').catch(() => ({ value: '5' })),
-  })
-
-  const { data: priceSyncIntervalData } = useQuery({
-    queryKey: ['setting', 'price_sync_interval_minutes'],
-    queryFn: () => getSetting('price_sync_interval_minutes').catch(() => ({ value: '30' })),
-  })
-
   const { data: priceAlertsData } = useQuery({
     queryKey: ['setting', 'price_alerts_enabled'],
     queryFn: () => getSetting('price_alerts_enabled').catch(() => ({ value: 'false' })),
@@ -453,6 +353,45 @@ export default function Settings() {
     queryFn: () => getSetting('global_gemini_api_key').catch(() => ({ value: '' })),
     enabled: user?.role === 'admin',
   })
+
+  const { data: artworkStatus, dataUpdatedAt: artworkStatusUpdatedAt, isLoading: artworkStatusLoading, isError: artworkStatusError } = useQuery({
+    queryKey: ['artwork-status'],
+    queryFn: getArtworkStatus,
+    enabled: user?.role === 'admin',
+    // Poll only while a sweep is active (started here or elsewhere).
+    refetchInterval: (query) => (query.state.data?.running || sweepPhase === 'running' ? 2500 : false),
+  })
+
+  // Only the accepted run's terminal result confirms completion. Global
+  // counters and an idle worker can change for unrelated reasons.
+  useEffect(() => {
+    if (sweepPhase !== 'running' || !sweepRunIdRef.current) return
+    const run = artworkStatus?.run
+    if (run?.id !== sweepRunIdRef.current) return
+    if (['completed', 'partial', 'failed'].includes(run.state)) finishArtworkSweep(artworkStatus)
+  }, [artworkStatus, artworkStatusUpdatedAt, sweepPhase])
+
+  useEffect(() => {
+    if (sweepPhase !== 'running' || artworkStatus?.run?.id === sweepRunIdRef.current) return
+    // A restart loses process-local progress. Explain the uncertainty rather
+    // than inventing success, and keep the server's duplicate-run protection.
+    const timer = setTimeout(() => {
+      setSweepPhase('idle')
+      setSweepError(t('settings.artworkStatusUnknown'))
+    }, 30000)
+    return () => clearTimeout(timer)
+  }, [sweepPhase, artworkStatus?.run?.id])
+
+  useEffect(() => {
+    if (!artworkStatusError || sweepPhase !== 'running') return
+    // A transient status failure can recover on the next poll; give the query a
+    // few retries before unlocking the action with an explanation.
+    const timeoutId = setTimeout(() => {
+      setSweepPhase('idle')
+      setSweepError(t('settings.artworkStatusError'))
+    }, 15000)
+    return () => clearTimeout(timeoutId)
+  }, [artworkStatusError, sweepPhase])
 
   // Public profile
   const [profilePublic, setProfilePublic] = useState(false)
@@ -496,26 +435,34 @@ export default function Settings() {
     queryFn: () => getTelegramStatus().catch(() => ({ configured: false })),
   })
 
-  const { data: syncStatus } = useQuery({
-    queryKey: ['sync-status'],
-    queryFn: () => getSyncStatus().then((r) => r.data),
-    refetchInterval: 10000,
-  })
-
-  const { data: customMatches = [] } = useQuery({
-    queryKey: ['custom-matches'],
-    queryFn: () => getCustomMatches().then((r) => r.data),
-    refetchInterval: 60000,
-  })
-
-  // Sync fetched data → local state
-  useEffect(() => {
-    if (fullSyncIntervalData?.value) setFullSyncIntervalDays(fullSyncIntervalData.value)
-  }, [fullSyncIntervalData])
-
-  useEffect(() => {
-    if (priceSyncIntervalData?.value) setPriceSyncIntervalMinutes(priceSyncIntervalData.value)
-  }, [priceSyncIntervalData])
+  // Values supplied by the server environment are not returned by the API, so
+  // the inputs stay empty and say where the value comes from. Typing a value
+  // marks the field dirty and saving it overrides the environment.
+  const telegramBotTokenFromEnvironment = telegramBotTokenData?.source === 'environment'
+  const telegramChatIdFromEnvironment = telegramChatIdData?.source === 'environment'
+  const [telegramSaving, setTelegramSaving] = useState(false)
+  const saveTelegramCredential = async (key, value) => {
+    setTelegramSaving(true)
+    try {
+      await setSetting(key, value)
+      if (key === 'telegram_bot_token') {
+        setTelegramBotToken(value)
+        setTelegramBotTokenDirty(false)
+      } else {
+        setTelegramChatId(value)
+        setTelegramChatIdDirty(false)
+      }
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['setting', key] }),
+        queryClient.invalidateQueries({ queryKey: ['telegram-status'] }),
+      ])
+      toast.success(t('settings.saved'))
+    } catch {
+      toast.error(t('settings.saveFailed'))
+    } finally {
+      setTelegramSaving(false)
+    }
+  }
 
   useEffect(() => {
     if (priceAlertsData?.value) setPriceAlertsEnabled(priceAlertsData.value === 'true')
@@ -541,26 +488,6 @@ export default function Settings() {
   useEffect(() => {
     if (telegramChatIdData?.value !== undefined && !telegramChatIdDirty) setTelegramChatId(telegramChatIdData.value)
   }, [telegramChatIdData])
-
-  // Sync mutation (full)
-  const syncMutation = useMutation({
-    mutationFn: triggerSync,
-    onSuccess: () => {
-      toast.success(t('settings.syncStarted'))
-      setTimeout(() => queryClient.invalidateQueries(), 5000)
-    },
-    onError: () => toast.error(t('settings.syncFailed')),
-  })
-
-  // Forced price sync mutation (all tracked collection/wishlist/binder cards)
-  const allPriceSyncMutation = useMutation({
-    mutationFn: triggerAllPriceSync,
-    onSuccess: () => {
-      toast.success(t('settings.syncStarted'))
-      setTimeout(() => queryClient.invalidateQueries(), 5000)
-    },
-    onError: () => toast.error(t('settings.syncFailed')),
-  })
 
   const avatarMutation = useMutation({
     mutationFn: (avatarId) => changeAvatar(avatarId),
@@ -625,8 +552,6 @@ export default function Settings() {
     }
   }
 
-  const isRunning = syncStatus?.is_running || syncStatus?.is_price_sync_running || syncMutation.isPending || allPriceSyncMutation.isPending
-
   // Save helper
   const saveSetting = async (key, value) => {
     try {
@@ -636,18 +561,6 @@ export default function Settings() {
     } catch {
       toast.error(t('settings.saveFailed'))
     }
-  }
-
-  const handlePriceSyncIntervalChange = async (val) => {
-    setPriceSyncIntervalMinutes(val)
-    await saveSetting('price_sync_interval_minutes', val)
-    try { await reschedulePriceSync(parseInt(val)) } catch {}
-  }
-
-  const handleFullSyncIntervalChange = async (val) => {
-    setFullSyncIntervalDays(val)
-    await saveSetting('full_sync_interval_days', val)
-    try { await rescheduleFullSync(parseInt(val)) } catch {}
   }
 
   const handlePriceAlertsToggle = async (val) => {
@@ -680,16 +593,6 @@ export default function Settings() {
   const handlePriceTypeChange = async (val) => {
     try {
       await updateSettings({ price_primary: val })
-      toast.success(t('settings.saved'))
-    } catch {
-      toast.error(t('settings.saveFailed'))
-    }
-  }
-
-  const handleTcgdexSyncLanguagesChange = async (val) => {
-    try {
-      await updateSettings({ tcgdex_sync_languages: normalizeTcgdexLanguageCsv(val) })
-      invalidateTcgdexFilterLanguages(queryClient)
       toast.success(t('settings.saved'))
     } catch {
       toast.error(t('settings.saveFailed'))
@@ -742,6 +645,15 @@ export default function Settings() {
     }
   }
 
+  const handleHoloEffectsToggle = async (enabled) => {
+    try {
+      await updateSettings({ holo_effects_enabled: enabled ? 'true' : 'false' })
+      toast.success(t('settings.saved'))
+    } catch {
+      toast.error(t('settings.saveFailed'))
+    }
+  }
+
   const handleDeleteCardPhotos = async () => {
     const confirmed = await confirmDialog({
       title: t('common.delete'),
@@ -781,15 +693,35 @@ export default function Settings() {
     }
   }
 
-  const handleAdminBooleanSettingToggle = async (key, enabled) => {
+  const finishArtworkSweep = (status) => {
+    const run = status.run
+    if (run.state === 'failed') {
+      setSweepError(t('settings.artworkSweepFailed'))
+    } else {
+      setSweepResult({ cardsFixed: run.stats?.cards_updated ?? null, imagelessCards: status.imagelessCards ?? null })
+      if (run.state === 'partial') setSweepError(t('settings.artworkSweepPartial'))
+    }
+    setSweepPhase('done')
+    sweepRunIdRef.current = null
+  }
+
+  const handleArtworkRecheck = async () => {
+    setSweepError('')
+    setSweepResult(null)
+    sweepRunIdRef.current = null
+    setSweepPhase('running')
     try {
-      await updateSettings({ [key]: enabled ? 'true' : 'false' })
-      if (key === 'tcgdex_digital_sets_enabled') {
-        queryClient.invalidateQueries()
+      const data = await startArtworkRecheck()
+      if (!data?.started) {
+        setSweepPhase('idle')
+        setSweepError(data?.reason || t('settings.artworkRecheckBusy'))
+        return
       }
-      toast.success(t('settings.saved'))
-    } catch {
-      toast.error(t('settings.saveFailed'))
+      sweepRunIdRef.current = data.runId
+      queryClient.invalidateQueries({ queryKey: ['artwork-status'] })
+    } catch (err) {
+      setSweepPhase('idle')
+      setSweepError(err.response?.data?.detail || t('settings.artworkRecheckFailed'))
     }
   }
 
@@ -835,16 +767,28 @@ export default function Settings() {
   const currentAppLang = currentLang === 'zh' ? 'zh-cn' : currentLang
   const currentCurrency = settings.currency || 'EUR'
   const currentPriceType = settings.price_primary || 'trend'
-  const exportParams = { price_field: pricePrimaryField, currency: currentCurrency, exchange_rate: exchangeRate }
-  const currentTcgdexSyncLanguages = normalizeTcgdexLanguageCsv(settings.tcgdex_sync_languages || 'en,de')
-  const digitalSetsEnabled = settings.tcgdex_digital_sets_enabled === 'true'
-  const crossLanguagePriceFallback = settings.cross_language_price_fallback !== 'false'
-  const crossLanguageImageFallback = settings.cross_language_image_fallback !== 'false'
+  const currencyOptions = currencyOptionsFor(currencyList, currentCurrency)
+  const currencyDescription = currencyListError
+    ? t('settings.currencyListUnavailable')
+    : ((!exchangeRateReady || !usdExchangeRateReady)
+      ? t('settings.currencyRateUnavailable')
+      : (exchangeRateStale
+        ? `${t('settings.currencyRateCached')} ${exchangeRateDate || ''}`.trim()
+        : t('settings.currencyDesc')))
+  const exportParams = { price_field: pricePrimaryField, currency: displayCurrency }
+  const handleCsvExport = async () => {
+    try {
+      await exportCSV(exportParams)
+    } catch (error) {
+      toast.error(error.response?.data?.detail || t('common.error'))
+    }
+  }
   const scanDiagnosticsEnabled = settings.scan_diagnostics_enabled === 'true'
   const scanDiagnosticsAvailable = settings.scan_diagnostics_available === 'true'
   const scanDiagnosticsDeletionAvailable = settings.scan_diagnostics_deletion_available === 'true'
   const geminiFallbackEnabled = settings.scanner_gemini_fallback === 'true'
   const preferOwnCardPhotos = settings.prefer_own_card_photos === 'true'
+  const holoEffectsEnabled = settings.holo_effects_enabled === 'true'
 
   const usernameMutation = useMutation({
     mutationFn: (username) => changeUsername(username),
@@ -858,16 +802,104 @@ export default function Settings() {
     onError: (error) => toast.error(error.response?.data?.detail || t('common.error')),
   })
 
+  // Linking is only offered when the deployment has OIDC. The identity endpoint
+  // may not exist in an older running backend, so a failed lookup keeps the
+  // section explanatory instead of breaking the whole settings page.
+  const oidcIdentityQuery = useQuery({
+    queryKey: ['oidc-identity'],
+    queryFn: getOidcIdentity,
+    enabled: oidcEnabled,
+    retry: false,
+    staleTime: 30_000,
+  })
+  const oidcIdentity = parseOidcIdentity(oidcIdentityQuery.data)
+  const oidcProviderName = oidcDisplayName || t('auth.ssoDefaultName')
+  const oidcIdentityUnavailable = oidcIdentityQuery.isError
+    || (!oidcIdentityQuery.isLoading && !oidcIdentity)
+  const oidcIdentityLoading = oidcIdentityQuery.isLoading && !oidcIdentity
+
+  const oidcLinkMutation = useMutation({
+    mutationFn: linkOidcIdentity,
+    onSuccess: (payload) => {
+      const authorizationUrl = safeAuthorizationUrl(payload)
+      if (!authorizationUrl) {
+        toast.error(t('settings.oidc.linkFailed'))
+        return
+      }
+      setOidcDialog(null)
+      setOidcPassword('')
+      window.location.assign(authorizationUrl)
+    },
+    onError: (error) => toast.error(
+      error?.response?.status === 401
+        ? t('settings.oidc.incorrectPassword')
+        : t('settings.oidc.linkFailed')
+    ),
+  })
+
+  const oidcUnlinkMutation = useMutation({
+    mutationFn: unlinkOidcIdentity,
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['oidc-identity'] })
+      setOidcDialog(null)
+      setOidcPassword('')
+      toast.success(t('settings.oidc.unlinked'))
+    },
+    onError: (error) => toast.error(
+      error?.response?.status === 401
+        ? t('settings.oidc.incorrectPassword')
+        : t('settings.oidc.unlinkFailed')
+    ),
+  })
+
+  const oidcPending = oidcLinkMutation.isPending || oidcUnlinkMutation.isPending
+  const oidcDialogError = oidcDialog === 'link' ? oidcLinkMutation.isError : oidcUnlinkMutation.isError
+
+  const openOidcDialog = (kind) => {
+    oidcLinkMutation.reset()
+    oidcUnlinkMutation.reset()
+    setOidcPassword('')
+    setOidcDialog(kind)
+  }
+
+  const startOidcUnlink = async () => {
+    const confirmed = await confirmDialog({
+      title: t('settings.oidc.unlinkTitle'),
+      message: t('settings.oidc.unlinkConfirm'),
+      confirmLabel: t('settings.oidc.unlink'),
+      cancelLabel: t('common.cancel'),
+      destructive: true,
+    })
+    if (confirmed) openOidcDialog('unlink')
+  }
+
+  const submitOidcPassword = (event) => {
+    event.preventDefault()
+    if (!oidcPassword || oidcPending) return
+    if (oidcDialog === 'link') {
+      oidcLinkMutation.mutate(oidcPassword)
+    } else {
+      oidcUnlinkMutation.mutate(oidcPassword)
+    }
+  }
+
+  const closeOidcDialog = () => {
+    if (oidcPending) return
+    setOidcDialog(null)
+    setOidcPassword('')
+  }
+
   const handleAvatarSelect = (avatarId) => {
     avatarMutation.mutate(avatarId)
   }
 
-  const lastFullSyncText = syncStatus?.last_full_sync?.finished_at
-    ? formatDistanceToNow(new Date(syncStatus.last_full_sync.finished_at), { addSuffix: true })
-    : t('settings.neverSynced')
-  const lastFullSyncDescription = syncStatus?.last_full_sync?.status === 'error'
-    ? `${t('settings.lastSyncFailed')} ${lastFullSyncText}${syncStatus.last_full_sync.error_message ? `: ${syncStatus.last_full_sync.error_message}` : ''}`
-    : lastFullSyncText
+  const lastArtworkSweepText = artworkStatus?.lastSweepAt
+    ? formatDistanceToNow(new Date(artworkStatus.lastSweepAt), { addSuffix: true })
+    : t('settings.artworkNeverChecked')
+  const lastArtworkSweepTitle = artworkStatus?.lastSweepAt
+    ? new Date(artworkStatus.lastSweepAt).toLocaleString()
+    : undefined
+  const artworkBusy = sweepPhase === 'running' || Boolean(artworkStatus?.running)
 
   return (
     <div className="space-y-6 py-6">
@@ -878,7 +910,7 @@ export default function Settings() {
       <div className="flex border-b border-border overflow-x-auto scrollbar-none -mx-4 px-4" style={{WebkitOverflowScrolling:"touch"}}>
         {[
           { key: 'general', label: t('settings.tabs.general') },
-          ...(user?.role === 'admin' ? [{ key: 'sync', label: t('settings.tabs.dataSync') }] : []),
+          ...(user?.role === 'admin' ? [{ key: 'sync', label: t('settings.sectionData') }] : []),
           { key: 'notifications', label: t('settings.tabs.notifications') },
           { key: 'community', label: t('settings.tabs.community') },
           ...(user?.role === 'admin' && multiUser ? [{ key: 'users', label: t('settings.tabs.users') }] : []),
@@ -933,7 +965,7 @@ export default function Settings() {
                       type="text"
                       value={usernameInput}
                       onChange={(e) => setUsernameInput(e.target.value)}
-                      className="w-32 rounded-lg border border-border bg-bg-primary px-2 py-1.5 text-xs text-text-primary outline-none focus:border-brand-red"
+                      className="w-32 rounded-lg border border-border bg-bg-primary px-2 py-1.5 text-xs text-text-primary outline-hidden focus:border-brand-red"
                       style={{ WebkitTextFillColor: "var(--color-text-primary)", WebkitBoxShadow: "0 0 0px 1000px var(--color-bg) inset" }}
                       autoFocus
                       maxLength={32}
@@ -958,6 +990,92 @@ export default function Settings() {
 
             </SettingsCard>
           </section>
+
+          {/* ── SINGLE SIGN-ON ── */}
+          {oidcEnabled && (
+            <section className="space-y-1">
+              <SectionHeader title={t('settings.sectionSignIn')} />
+              <SettingsCard>
+                <SettingsRow
+                  label={t('settings.oidc.providerLabel')}
+                  description={`${oidcProviderName} · ${t('settings.oidc.providerDesc')}`}
+                  last={oidcIdentityLoading || oidcIdentityUnavailable || !oidcIdentity}
+                >
+                  {oidcIdentityLoading ? (
+                    <span role="status" aria-live="polite" className="text-xs text-text-muted">
+                      {t('settings.oidc.checking')}
+                    </span>
+                  ) : oidcIdentityUnavailable ? (
+                    <div className="flex flex-col items-start gap-2 sm:items-end">
+                      <span className="text-xs text-text-muted">{t('settings.oidc.unavailable')}</span>
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        onClick={() => oidcIdentityQuery.refetch()}
+                        disabled={oidcIdentityQuery.isFetching}
+                      >
+                        <RefreshCw size={13} className={oidcIdentityQuery.isFetching ? 'animate-spin' : ''} aria-hidden="true" />
+                        {t('settings.oidc.retry')}
+                      </button>
+                    </div>
+                  ) : (
+                    <span className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-semibold ${
+                      oidcIdentity.linked ? 'bg-green/10 text-green' : 'bg-white/5 text-text-muted'
+                    }`}>
+                      {oidcIdentity.linked
+                        ? <ShieldCheck size={13} aria-hidden="true" />
+                        : <Unlink size={13} aria-hidden="true" />}
+                      {oidcIdentity.linked ? t('settings.oidc.linked') : t('settings.oidc.notLinked')}
+                    </span>
+                  )}
+                </SettingsRow>
+
+                {oidcIdentity && !oidcIdentityUnavailable && (
+                  oidcIdentity.linked ? (
+                    <SettingsRow
+                      label={t('settings.oidc.unlinkLabel')}
+                      description={
+                        !passwordLoginEnabled
+                          ? t('settings.oidc.unlinkOidcOnly')
+                          : !oidcIdentity.unlinkPermitted
+                            ? t('settings.oidc.unlinkNotPermitted')
+                            : t('settings.oidc.unlinkDesc')
+                      }
+                      last
+                    >
+                      <button
+                        type="button"
+                        className="btn-ghost-sm border-brand-red/30 text-brand-red hover:bg-brand-red/10"
+                        disabled={!passwordLoginEnabled || !oidcIdentity.unlinkPermitted}
+                        onClick={startOidcUnlink}
+                      >
+                        <Unlink size={13} aria-hidden="true" />
+                        {t('settings.oidc.unlink')}
+                      </button>
+                    </SettingsRow>
+                  ) : (
+                    <SettingsRow
+                      label={t('settings.oidc.linkLabel')}
+                      description={passwordLoginEnabled
+                        ? t('settings.oidc.linkDesc')
+                        : t('settings.oidc.linkNeedsPassword')}
+                      last
+                    >
+                      <button
+                        type="button"
+                        className="btn-ghost-sm"
+                        disabled={!passwordLoginEnabled}
+                        onClick={() => openOidcDialog('link')}
+                      >
+                        <Link2 size={13} aria-hidden="true" />
+                        {t('settings.oidc.link')}
+                      </button>
+                    </SettingsRow>
+                  )
+                )}
+              </SettingsCard>
+            </section>
+          )}
 
           {/* ── PUBLIC PROFILE ── */}
           {(user?.role === 'admin' || publicProfilesEnabled) && <section className="space-y-1">
@@ -1082,15 +1200,15 @@ export default function Settings() {
               <SettingsCard>
                 <SettingsRow
                   label={t('settings.multiUserMode')}
-                  description={modeLocked ? t('settings.multiUserModeLocked') : t('settings.multiUserModeDesc')}
+                  description={multiUserModeDescription}
                   last
                 >
                   <Toggle
                     value={multiUser}
-                    disabled={modeLocked}
+                    disabled={modeToggleLocked}
                     label={t('settings.multiUserMode')}
                     onChange={(val) => {
-                      if (modeLocked) return
+                      if (modeToggleLocked) return
                       setMultiUserModalMode(val ? 'enable' : 'disable')
                     }}
                   />
@@ -1157,11 +1275,12 @@ export default function Settings() {
                   onChange={handleLanguageChange}
                 />
               </SettingsRow>
-              <SettingsRow label={t('settings.currency')} description={t('settings.currencyDesc')}>
+              <SettingsRow label={t('settings.currency')} description={currencyDescription}>
                 <SelectControl
                   value={currentCurrency}
-                  options={CURRENCIES.map(c => ({ value: c.code, label: `${c.symbol} ${c.code}` }))}
+                  options={currencyOptions}
                   onChange={handleCurrencyChange}
+                  disabled={!currencyList.length}
                 />
               </SettingsRow>
               <SettingsRow label={t('settings.priceType')} description={t('settings.priceTypeDesc')}>
@@ -1186,6 +1305,16 @@ export default function Settings() {
                   value={preferOwnCardPhotos}
                   label={t('settings.preferOwnCardPhotos')}
                   onChange={handlePhotoPreferenceToggle}
+                />
+              </SettingsRow>
+              <SettingsRow
+                label={t('settings.holoEffects')}
+                description={t('settings.holoEffectsDesc')}
+              >
+                <Toggle
+                  value={holoEffectsEnabled}
+                  label={t('settings.holoEffects')}
+                  onChange={handleHoloEffectsToggle}
                 />
               </SettingsRow>
               <SettingsRow
@@ -1290,10 +1419,11 @@ export default function Settings() {
             <SectionHeader title={t('settings.sectionAbout')} />
             <SettingsCard>
               <SettingsRow label={t('settings.app')} description="Pokemon TCG Collection">
-                <span className="text-xs font-bold text-text-muted px-2 py-1 rounded-lg"
-                  style={{ background: 'rgba(255,255,255,0.05)' }}>
+                <button type="button" onClick={openReleaseNotes} disabled={!releaseNotesAvailable}
+                  title={t('releaseNotes.historyTitle')}
+                  className="text-xs font-semibold text-brand-red hover:opacity-80 transition-opacity disabled:cursor-default focus-visible:outline focus-visible:outline-2 focus-visible:outline-brand-red">
                   v{__APP_VERSION__}
-                </span>
+                </button>
               </SettingsRow>
               <SettingsRow label={t('settings.dataSource')} description={t('settings.dataSourceDesc')}>
                 <a
@@ -1345,117 +1475,100 @@ export default function Settings() {
 
       {activeTab === 'sync' && (
         <>
-          {/* ── 3. SYNCHRONISATION ── */}
+          {/* ── CARD ARTWORK ── */}
           <section className="space-y-1">
-            <SectionHeader title={t('settings.sectionSync')} />
-
-            {/* Card 1: Full Sync */}
+            <SectionHeader title={t('settings.sectionArtwork')} />
             <SettingsCard>
-              <SettingsRow label={t('settings.syncSetsCards')} description={lastFullSyncDescription}>
+              <div className="px-4 py-3.5" style={{ borderBottom: '1px solid rgba(255,255,255,0.05)' }}>
+                {artworkStatusError ? (
+                  <p className="text-xs" style={{ color: '#ef4444' }}>{t('settings.artworkStatusError')}</p>
+                ) : (
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                    <div
+                      className="rounded-xl px-3 py-2.5"
+                      style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.05)' }}
+                    >
+                      <p className="text-[10px] font-black uppercase tracking-[0.14em] text-text-muted">
+                        {t('settings.artworkCardsMissing')}
+                      </p>
+                      <p className="text-xl font-black text-text-primary mt-1 tabular-nums">
+                        {artworkStatusLoading ? '—' : (artworkStatus?.imagelessCards ?? '—')}
+                      </p>
+                      <p className="text-[11px] text-text-muted mt-0.5">
+                        {artworkStatus?.imagelessSets != null
+                          ? `${artworkStatus.imagelessSets} ${t('settings.artworkSetsAffected')}`
+                          : '\u00a0'}
+                      </p>
+                    </div>
+                    <div
+                      className="rounded-xl px-3 py-2.5"
+                      style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.05)' }}
+                    >
+                      <p className="text-[10px] font-black uppercase tracking-[0.14em] text-text-muted">
+                        {t('settings.artworkSetsPending')}
+                      </p>
+                      <p className="text-xl font-black text-text-primary mt-1 tabular-nums">
+                        {artworkStatusLoading ? '—' : (artworkStatus?.pendingSets ?? '—')}
+                      </p>
+                      <p className="text-[11px] text-text-muted mt-0.5">
+                        {artworkStatus?.dueSets != null
+                          ? `${artworkStatus.dueSets} ${t('settings.artworkSetsDue')}`
+                          : '\u00a0'}
+                      </p>
+                    </div>
+                    <div
+                      className="col-span-2 sm:col-span-1 rounded-xl px-3 py-2.5"
+                      style={{ background: 'rgba(255,255,255,0.03)', border: '1px solid rgba(255,255,255,0.05)' }}
+                    >
+                      <p className="text-[10px] font-black uppercase tracking-[0.14em] text-text-muted">
+                        {t('settings.artworkLastCheck')}
+                      </p>
+                      <p className="text-base font-bold text-text-primary mt-1.5" title={lastArtworkSweepTitle}>
+                        {artworkStatusLoading ? '—' : lastArtworkSweepText}
+                      </p>
+                    </div>
+                  </div>
+                )}
+                <p className="text-[11px] text-text-muted mt-3 leading-relaxed">
+                  {t('settings.artworkWhyMissing')}
+                </p>
+              </div>
+
+              <SettingsRow label={t('settings.artworkRefresh')} description={t('settings.artworkRefreshDesc')} last>
                 <button
-                  onClick={() => syncMutation.mutate()}
-                  disabled={isRunning}
-                  className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg transition-opacity disabled:opacity-50"
+                  onClick={handleArtworkRecheck}
+                  disabled={artworkBusy}
+                  aria-busy={artworkBusy}
+                  className="flex items-center justify-center gap-1.5 w-full sm:w-auto text-xs font-semibold px-3 py-1.5 rounded-lg transition-opacity disabled:opacity-50 disabled:cursor-not-allowed"
                   style={{ background: 'rgba(227,0,11,0.15)', color: '#e3000b', border: '1px solid rgba(227,0,11,0.3)' }}
                 >
-                  <RefreshCw size={13} className={isRunning ? 'animate-spin' : ''} />
-                  {isRunning ? t('settings.running') : t('settings.syncButton')}
+                  <RefreshCw size={13} className={artworkBusy ? 'animate-spin' : ''} />
+                  {artworkBusy ? t('settings.artworkRefreshBusy') : t('settings.artworkRefresh')}
                 </button>
               </SettingsRow>
-              {user?.role === 'admin' && (
-                <SettingsRow label={t('settings.tcgdexSyncLanguages')} description={t('settings.tcgdexSyncLanguagesDesc')}>
-                  <TcgdexLanguageControl
-                    value={currentTcgdexSyncLanguages}
-                    onChange={handleTcgdexSyncLanguagesChange}
-                    selectedLabel={t('settings.tcgdexSyncLanguagesSelected')}
-                    fallbackNote={t('settings.tcgdexSyncLanguagesFallbackNote')}
-                  />
-                </SettingsRow>
-              )}
-              {user?.role === 'admin' && (
-                <>
-                  <SettingsRow label={t('settings.digitalSets')} description={t('settings.digitalSetsDesc')}>
-                    <Toggle
-                      value={digitalSetsEnabled}
-                      label={t('settings.digitalSets')}
-                      onChange={(val) => handleAdminBooleanSettingToggle('tcgdex_digital_sets_enabled', val)}
-                    />
-                  </SettingsRow>
-                  <SettingsRow label={t('settings.crossLanguagePriceFallback')} description={t('settings.crossLanguagePriceFallbackDesc')}>
-                    <Toggle
-                      value={crossLanguagePriceFallback}
-                      label={t('settings.crossLanguagePriceFallback')}
-                      onChange={(val) => handleAdminBooleanSettingToggle('cross_language_price_fallback', val)}
-                    />
-                  </SettingsRow>
-                  <SettingsRow label={t('settings.crossLanguageImageFallback')} description={t('settings.crossLanguageImageFallbackDesc')}>
-                    <Toggle
-                      value={crossLanguageImageFallback}
-                      label={t('settings.crossLanguageImageFallback')}
-                      onChange={(val) => handleAdminBooleanSettingToggle('cross_language_image_fallback', val)}
-                    />
-                  </SettingsRow>
-                </>
-              )}
-              {customMatches.length > 0 && (
-                <SettingsRow label={t('migration.title')} description={`${customMatches.length} ${t('migration.pendingMatches')}`}>
-                  <button
-                    onClick={() => navigate('/migration')}
-                    className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg transition-opacity"
-                    style={{ background: 'rgba(245,200,66,0.15)', color: '#f5c842', border: '1px solid rgba(245,200,66,0.35)' }}
-                  >
-                    <Zap size={13} />
-                    {t('migration.title')}
-                  </button>
-                </SettingsRow>
-              )}
-              {user?.role === 'admin' && (
-                <SettingsRow label={t('settings.interval')} description={t('settings.syncSetsCardsDesc')} last>
-                  <SelectControl
-                    value={fullSyncIntervalDays}
-                    options={[
-                      { value: '1',  label: t('settings.day1') },
-                      { value: '2',  label: t('settings.days2') },
-                      { value: '3',  label: t('settings.days3') },
-                      { value: '5',  label: t('settings.days5') },
-                      { value: '7',  label: t('settings.days7') },
-                      { value: '14', label: t('settings.days14') },
-                      { value: '30', label: t('settings.days30') },
-                    ]}
-                    onChange={handleFullSyncIntervalChange}
-                  />
-                </SettingsRow>
-              )}
-            </SettingsCard>
 
-            {/* Card 2: Price Sync */}
-            <SettingsCard>
-              <SettingsRow label={t('settings.syncPricesOnly')} description={t('settings.syncPricesOnlyDesc')}>
-                <button
-                  onClick={() => allPriceSyncMutation.mutate()}
-                  disabled={isRunning}
-                  className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg transition-opacity disabled:opacity-50"
-                  style={{ background: 'rgba(227,0,11,0.15)', color: '#e3000b', border: '1px solid rgba(227,0,11,0.3)' }}
-                >
-                  <RefreshCw size={13} className={isRunning ? 'animate-spin' : ''} />
-                  {isRunning ? t('settings.running') : t('settings.syncButton')}
-                </button>
-              </SettingsRow>
-              {user?.role === 'admin' && (
-                <SettingsRow label={t('settings.priceInterval')} description={t('settings.autoSmallSyncDesc')} last>
-                  <SelectControl
-                    value={priceSyncIntervalMinutes}
-                    options={[
-                      { value: '60',   label: t('settings.min60') },
-                      { value: '120',  label: t('settings.min120') },
-                      { value: '180',  label: t('settings.min180') },
-                      { value: '360',  label: t('settings.min360') },
-                      { value: '720',  label: t('settings.min720') },
-                      { value: '1440', label: t('settings.min1440') },
-                    ]}
-                    onChange={handlePriceSyncIntervalChange}
-                  />
-                </SettingsRow>
+              {(artworkBusy || sweepError || sweepResult) && (
+                <div className="-mt-1 px-4 pb-3.5 text-[11px] leading-relaxed" aria-live="polite">
+                  {sweepError && <p style={{ color: '#ef4444' }}>{sweepError}</p>}
+                  {artworkBusy && (
+                    <p className="flex items-center gap-1.5 text-text-muted">
+                      <RefreshCw size={11} className="animate-spin" />
+                      {t('settings.artworkSweepRunning')}
+                    </p>
+                  )}
+                  {!artworkBusy && sweepResult && (
+                    <p className="text-text-muted">
+                      {sweepResult.cardsFixed == null
+                        ? t('settings.artworkSweepFinished')
+                        : sweepResult.cardsFixed > 0
+                          ? `${sweepResult.cardsFixed} ${sweepResult.cardsFixed === 1 ? t('settings.artworkCardSingular') : t('settings.artworkCardPlural')} ${t('settings.artworkSweepGained')}.`
+                          : t('settings.artworkSweepNoNew')}
+                      {sweepResult.imagelessCards != null && (
+                        <> {`${sweepResult.imagelessCards} ${sweepResult.imagelessCards === 1 ? t('settings.artworkCardSingular') : t('settings.artworkCardPlural')} ${t('settings.artworkStillMissing')}`}</>
+                      )}
+                    </p>
+                  )}
+                </div>
               )}
             </SettingsCard>
           </section>
@@ -1484,7 +1597,7 @@ export default function Settings() {
                     const confirmed = await confirmDialog({
                       title: t('settings.clearImageCache'),
                       message: t('settings.clearImageCacheConfirm'),
-                      confirmLabel: t('common.clear'),
+                      confirmLabel: t('settings.clearImageCache'),
                       destructive: true,
                     })
                     if (!confirmed) return
@@ -1503,7 +1616,7 @@ export default function Settings() {
               </SettingsRow>
               <SettingsRow label={t('settings.csvExport')} description={t('settings.csvExportDesc')}>
                 <button
-                  onClick={() => exportCSV(exportParams)}
+                  onClick={handleCsvExport}
                   className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg transition-opacity"
                   style={{ background: 'rgba(255,255,255,0.07)', color: '#90a4ae', border: '1px solid rgba(255,255,255,0.1)' }}
                 >
@@ -1605,27 +1718,43 @@ export default function Settings() {
                 )}
               </SettingsRow>
               <SettingsRow label={t('settings.telegramBotToken')} description={t('settings.telegramBotTokenDesc')}>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap justify-end">
                   <input
                     type="password"
                     value={telegramBotToken}
                     onChange={e => { setTelegramBotToken(e.target.value); setTelegramBotTokenDirty(true) }}
                     placeholder="1234567890:AAF..."
+                    aria-label={t('settings.telegramBotToken')}
                     className="input text-xs font-mono"
                     style={{ minWidth: 0, width: 180 }}
                   />
-                  {telegramBotToken && !telegramBotTokenDirty && (
-                    <span className="text-xs text-green flex-shrink-0">✅</span>
+                  {telegramBotTokenFromEnvironment && !telegramBotTokenDirty && (
+                    <span
+                      className="text-xs text-text-muted flex-shrink-0"
+                      title={t('settings.telegramSetByEnvironmentHint')}
+                    >
+                      {t('settings.telegramSetByEnvironment')}
+                    </span>
+                  )}
+                  {telegramBotTokenData?.source === 'user' && !telegramBotTokenDirty && (
+                    <>
+                      <span className="text-xs text-text-muted">{t('settings.telegramPersonalSetting')}</span>
+                      {user?.role === 'admin' && (
+                        <button
+                          disabled={telegramSaving}
+                          onClick={() => saveTelegramCredential('telegram_bot_token', '')}
+                          className="btn-secondary-sm"
+                          title={t('settings.telegramUseServerHint')}
+                        >
+                          {t('settings.telegramUseServer')}
+                        </button>
+                      )}
+                    </>
                   )}
                   {telegramBotTokenDirty && (
                     <button
-                      onClick={async () => {
-                        await saveSetting('telegram_bot_token', telegramBotToken)
-                        setTelegramBotTokenDirty(false)
-                        queryClient.invalidateQueries({ queryKey: ['setting', 'telegram_bot_token'] })
-                        queryClient.invalidateQueries({ queryKey: ['telegram-status'] })
-                        toast.success(t('settings.apiKeySaved'))
-                      }}
+                      disabled={telegramSaving}
+                      onClick={() => saveTelegramCredential('telegram_bot_token', telegramBotToken)}
                       className="btn-primary-sm flex-shrink-0"
                     >
                       {t('common.save')}
@@ -1634,27 +1763,43 @@ export default function Settings() {
                 </div>
               </SettingsRow>
               <SettingsRow label={t('settings.telegramChatId')} description={t('settings.telegramChatIdDesc')}>
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap justify-end">
                   <input
                     type="text"
                     value={telegramChatId}
                     onChange={e => { setTelegramChatId(e.target.value); setTelegramChatIdDirty(true) }}
                     placeholder="-100123456789"
+                    aria-label={t('settings.telegramChatId')}
                     className="input text-xs font-mono"
                     style={{ minWidth: 0, width: 140 }}
                   />
-                  {telegramChatId && !telegramChatIdDirty && (
-                    <span className="text-xs text-green flex-shrink-0">✅</span>
+                  {telegramChatIdFromEnvironment && !telegramChatIdDirty && (
+                    <span
+                      className="text-xs text-text-muted flex-shrink-0"
+                      title={t('settings.telegramSetByEnvironmentHint')}
+                    >
+                      {t('settings.telegramSetByEnvironment')}
+                    </span>
+                  )}
+                  {telegramChatIdData?.source === 'user' && !telegramChatIdDirty && (
+                    <>
+                      <span className="text-xs text-text-muted">{t('settings.telegramPersonalSetting')}</span>
+                      {user?.role === 'admin' && (
+                        <button
+                          disabled={telegramSaving}
+                          onClick={() => saveTelegramCredential('telegram_chat_id', '')}
+                          className="btn-secondary-sm"
+                          title={t('settings.telegramUseServerHint')}
+                        >
+                          {t('settings.telegramUseServer')}
+                        </button>
+                      )}
+                    </>
                   )}
                   {telegramChatIdDirty && (
                     <button
-                      onClick={async () => {
-                        await saveSetting('telegram_chat_id', telegramChatId)
-                        setTelegramChatIdDirty(false)
-                        queryClient.invalidateQueries({ queryKey: ['setting', 'telegram_chat_id'] })
-                        queryClient.invalidateQueries({ queryKey: ['telegram-status'] })
-                        toast.success(t('settings.apiKeySaved'))
-                      }}
+                      disabled={telegramSaving}
+                      onClick={() => saveTelegramCredential('telegram_chat_id', telegramChatId)}
                       className="btn-primary-sm flex-shrink-0"
                     >
                       {t('common.save')}
@@ -1662,6 +1807,9 @@ export default function Settings() {
                   )}
                 </div>
               </SettingsRow>
+              {telegramBotTokenData?.source && telegramChatIdData?.source && telegramBotTokenData.source !== telegramChatIdData.source && (
+                <p className="text-xs text-amber-400 px-4 py-2">{t('settings.telegramMixedSources')}</p>
+              )}
               <SettingsRow
                 label={t('settings.priceAlerts')}
                 description={t('settings.priceAlertsDesc')}
@@ -1682,7 +1830,7 @@ export default function Settings() {
                       onBlur={handleAlertThresholdBlur}
                       min="1"
                       max="100"
-                      className="text-xs font-semibold text-text-primary rounded-lg px-3 py-1.5 outline-none w-16 text-right"
+                      className="text-xs font-semibold text-text-primary rounded-lg px-3 py-1.5 outline-hidden focus-visible:ring-2 focus-visible:ring-brand-red/60 w-16 text-right"
                       style={{
                         background: 'rgba(255,255,255,0.07)',
                         border: '1px solid rgba(255,255,255,0.1)',
@@ -1695,6 +1843,8 @@ export default function Settings() {
               {!priceAlertsEnabled && <div style={{ height: 0 }} />}
             </SettingsCard>
           </section>
+
+          <NotificationsCard />
         </>
       )}
 
@@ -1733,6 +1883,69 @@ export default function Settings() {
       {activeTab === 'users' && user?.role === 'admin' && multiUser && (
         <UsersTab t={t} queryClient={queryClient} />
       )}
+
+      <Modal
+        isOpen={Boolean(oidcDialog)}
+        onClose={closeOidcDialog}
+        title={oidcDialog === 'link' ? t('settings.oidc.linkTitle') : t('settings.oidc.unlinkModalTitle')}
+        size="sm"
+        mobileSheet={false}
+      >
+        <form onSubmit={submitOidcPassword} className="space-y-4 p-4">
+          <p className="text-sm leading-relaxed text-text-muted">
+            {oidcDialog === 'link'
+              ? t('settings.oidc.linkPasswordHint')
+              : t('settings.oidc.unlinkPasswordHint')}
+          </p>
+          <div>
+            <label htmlFor="oidc-current-password" className="mb-1 block text-xs text-text-secondary">
+              {t('settings.users.currentPassword')}
+            </label>
+            <input
+              id="oidc-current-password"
+              type="password"
+              value={oidcPassword}
+              onChange={(e) => setOidcPassword(e.target.value)}
+              className="input w-full"
+              autoComplete="current-password"
+              autoFocus
+              required
+            />
+          </div>
+          {oidcDialogError && (
+            <p role="alert" className="text-sm text-brand-red">
+              {oidcDialog === 'link'
+                ? t('settings.oidc.linkFailed')
+                : t('settings.oidc.unlinkFailed')}
+            </p>
+          )}
+          <div className="flex flex-col-reverse gap-2 border-t border-border pt-4 sm:flex-row sm:justify-end">
+            <button
+              type="button"
+              className="btn-ghost w-full sm:w-auto"
+              onClick={closeOidcDialog}
+              disabled={oidcPending}
+            >
+              {t('common.cancel')}
+            </button>
+            <button
+              type="submit"
+              className={
+                oidcDialog === 'unlink'
+                  ? 'btn-ghost w-full border-brand-red/30 text-brand-red hover:bg-brand-red/10 sm:w-auto'
+                  : 'btn-primary w-full sm:w-auto'
+              }
+              disabled={!oidcPassword || oidcPending}
+            >
+              {oidcPending
+                ? t('common.saving')
+                : oidcDialog === 'link'
+                  ? t('settings.oidc.link')
+                  : t('settings.oidc.unlink')}
+            </button>
+          </div>
+        </form>
+      </Modal>
 
       <AvatarPicker
         isOpen={showAvatarPicker}
@@ -1854,8 +2067,8 @@ function UsersTab({ t, queryClient }) {
         <SectionHeader title={t('settings.users.changePassword')} />
         <SettingsCard>
           <div className="px-4 py-3 space-y-3">
-            <input type="password" placeholder={t('settings.users.currentPassword')} value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} className="input w-full" />
-            <input type="password" placeholder={t('settings.users.newPassword')} value={newPw} onChange={(e) => setNewPw(e.target.value)} className="input w-full" />
+            <input type="password" name="current-password" id="change-current-password" autoComplete="current-password" aria-label={t('settings.users.currentPassword')} placeholder={t('settings.users.currentPassword')} value={currentPw} onChange={(e) => setCurrentPw(e.target.value)} className="input w-full" />
+            <input type="password" name="new-password" id="change-new-password" autoComplete="new-password" aria-label={t('settings.users.newPassword')} placeholder={t('settings.users.newPassword')} value={newPw} onChange={(e) => setNewPw(e.target.value)} className="input w-full" />
             <button onClick={() => changePwMut.mutate({ current_password: currentPw, new_password: newPw })} disabled={!currentPw || !newPw || changePwMut.isPending} className="btn-primary text-sm">
               {t('settings.users.changePassword')}
             </button>
@@ -1867,11 +2080,11 @@ function UsersTab({ t, queryClient }) {
         <form onSubmit={handleSubmit} className="space-y-4 p-4">
           <div>
             <label className="text-xs text-text-secondary mb-1 block">{t('settings.users.username')}</label>
-            <input type="text" value={formUsername} onChange={(e) => setFormUsername(e.target.value)} className="input w-full" required />
+            <input type="text" name="new-user-username" id="user-form-username" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={formUsername} onChange={(e) => setFormUsername(e.target.value)} className="input w-full" required />
           </div>
           <div>
             <label className="text-xs text-text-secondary mb-1 block">{t('settings.users.password')}{editingUser && ' (leave blank to keep)'}</label>
-            <input type="password" value={formPassword} onChange={(e) => setFormPassword(e.target.value)} className="input w-full" {...(!editingUser && { required: true })} />
+            <input type="password" name="new-user-password" id="user-form-password" autoComplete="new-password" value={formPassword} onChange={(e) => setFormPassword(e.target.value)} className="input w-full" {...(!editingUser && { required: true })} />
           </div>
           <div>
             <label className="text-xs text-text-secondary mb-1 block">{t('settings.users.role')}</label>

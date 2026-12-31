@@ -93,16 +93,37 @@ def collection_item_allocated_quantity(
     ).get(collection_item_id, 0)
 
 
-def collection_item_available_quantity(
+_ALL_FINISHES = object()
+
+
+def trim_deck_allocations(
     db: Session,
-    user_id: int,
-    collection_item: CollectionItem,
-    exclude_binder_card_id: int | None = None,
-) -> int:
-    allocated = collection_item_allocated_quantity(
-        db,
-        user_id,
-        collection_item.id,
-        exclude_binder_card_id=exclude_binder_card_id,
+    binder_id: int,
+    card_id: str,
+    required_quantity: int,
+    required_variant=_ALL_FINISHES,
+) -> None:
+    """Trim one requirement's allocations, or the whole card when unspecified."""
+    query = db.query(BinderCard).filter(
+        BinderCard.binder_id == binder_id,
+        BinderCard.card_id == card_id,
+        BinderCard.collection_item_id.isnot(None),
     )
-    return max(int(collection_item.quantity or 0) - allocated, 0)
+    if required_variant is not _ALL_FINISHES:
+        query = query.filter(BinderCard.required_variant == required_variant)
+    allocations = query.order_by(BinderCard.id.asc()).with_for_update(of=BinderCard).all()
+    remaining = max(
+        sum(stored_binder_quantity(row.required_quantity) for row in allocations)
+        - max(int(required_quantity or 0), 0),
+        0,
+    )
+    for row in reversed(allocations):
+        if remaining == 0:
+            break
+        quantity = stored_binder_quantity(row.required_quantity)
+        removed = min(quantity, remaining)
+        if removed == quantity:
+            db.delete(row)
+        else:
+            row.required_quantity = quantity - removed
+        remaining -= removed

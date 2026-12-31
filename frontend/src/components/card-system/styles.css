@@ -1,3 +1,4 @@
+@layer components {
   .unified-card-frame {
     position: relative;
     width: 100%;
@@ -30,6 +31,15 @@
     border-radius: var(--pc-card-art-radius);
     background: var(--color-elevated);
   }
+  /* Keep the underlay inside this frame's paint order: the small scan (and the
+     shimmer behind it) sit above the frame background but below the image, so
+     the frame never flashes empty while the large scan is on its way. */
+  .unified-card-image { isolation: isolate; }
+  .unified-card-underlay { z-index: -1; }
+  .unified-card-image-crossfade { transition: opacity 240ms ease-out; }
+  @media (prefers-reduced-motion: reduce) {
+    .unified-card-image-crossfade { transition: none; }
+  }
   .unified-card-action-layer { position: relative; }
   .unified-card-primary-action {
     position: absolute;
@@ -43,7 +53,7 @@
   }
   .unified-card-primary-action:focus-visible { outline: none; }
   .unified-card-primary-action:disabled { cursor: not-allowed; }
-  .unified-card-image-error { z-index: 40; }
+  .unified-card-image-error { pointer-events: none; }
   .unified-card-caption {
     height: var(--pc-card-caption-height);
     overflow: hidden;
@@ -63,6 +73,16 @@
     font-size: 0.875rem;
     font-weight: 600;
     color: var(--color-text-primary);
+  }
+  .pricing-card-summary { gap: 0.5rem; }
+  .pricing-card-number { font-size: 11px; }
+  /* Keep card numbers readable beside a warning in three-column phone grids.
+     Unaffected captions retain their existing typography. */
+  @media (max-width: 639px) {
+    .pricing-card-summary:has([data-pricing-warning]) { gap: 4px; }
+    .unified-card-caption:has([data-pricing-warning]) .pricing-card-number { font-size: 9px; }
+    .unified-card-caption [data-pricing-warning] { font-size: 10px; gap: 2px; }
+    .unified-card-caption [data-pricing-warning] svg { width: 12px; height: 12px; }
   }
   .unified-card-caption-skeleton {
     background: linear-gradient(105deg, #202733 0 38%, #333c49 48%, #202733 58% 100%);
@@ -85,6 +105,23 @@
     border-radius: var(--pc-card-frame-radius-comparison);
   }
   .unified-card-frame-comparison .unified-card-art { border-radius: var(--pc-card-art-radius-comparison); }
+  /* Rounded overflow clipping can discard the backdrop mask in Chromium.
+     Clip the combined artwork stack instead, preserving the soft colour fade. */
+  .unified-card-art:has(> .unified-card-progress-grayscale) {
+    overflow: visible;
+    clip-path: inset(0 round var(--card-radius, var(--pc-card-art-radius)));
+  }
+  .unified-card-progress-grayscale {
+    position: absolute;
+    inset: 0;
+    z-index: 10;
+    pointer-events: none;
+    -webkit-backdrop-filter: grayscale(1);
+    backdrop-filter: grayscale(1);
+    /* Feather symmetrically around the true completion boundary. */
+    -webkit-mask-image: linear-gradient(to bottom, #000 calc(var(--card-missing-boundary) - var(--card-progress-feather, 6%)), transparent calc(var(--card-missing-boundary) + var(--card-progress-feather, 6%)));
+    mask-image: linear-gradient(to bottom, #000 calc(var(--card-missing-boundary) - var(--card-progress-feather, 6%)), transparent calc(var(--card-missing-boundary) + var(--card-progress-feather, 6%)));
+  }
   .unified-card-missing-overlay {
     position: absolute;
     inset: 0;
@@ -173,3 +210,4 @@
     from { background-position: 100% 0; }
     to { background-position: -120% 0; }
   }
+}

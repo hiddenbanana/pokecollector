@@ -7,8 +7,8 @@ import CardPriceDetails, { cardmarketPriceBreakdown, tcgplayerPriceBreakdown } f
 vi.mock('../../contexts/SettingsContext', () => ({
   useSettings: () => ({
     t: key => key,
-    formatPrice: value => `EUR ${Number(value).toFixed(2)}`,
-    formatUsdPrice: value => `USD ${Number(value).toFixed(2)}`,
+    formatPrice: value => `DKK ${Number(value).toFixed(2)}`,
+    formatUsdPrice: value => `DKK ${Number(value).toFixed(2)}`,
     pricePrimary: 'trend',
     pricePrimaryField: 'price_trend',
   }),
@@ -45,16 +45,26 @@ function renderPriceDetails(props = {}) {
 }
 
 describe('CardPriceDetails', () => {
+  it('labels the converted first-edition fallback as TCGPlayer, not Cardmarket', () => {
+    const markup = renderPriceDetails({
+      card: { id: 42, lang: 'en', price_tcg_normal_market: 4, price_tcg_first_edition_market: 8, price_tcg_usd_to_eur: 0.9 },
+      variant: 'First Edition',
+    })
+    expect(markup).toContain('data-price-source="tcgplayer"')
+    expect(markup).toContain('DKK 7.20')
+    expect(markup).toContain('First Edition')
+    expect(markup).not.toContain('prices.cardmarketTitle')
+  })
   it('renders the shared Cardmarket, purchase, and TCGPlayer information', () => {
     const markup = renderPriceDetails()
 
     expect(markup).toContain('prices.cardmarketTitle')
-    expect(markup).toContain('EUR 16.23')
+    expect(markup).toContain('DKK 16.23')
     expect(markup).toContain('cardmarket.buy')
     expect(markup).toContain('TCGPlayer')
-    expect(markup).toContain('USD 9.50')
-    expect(markup).toContain('USD 11.25')
-    expect(markup).toContain('USD 14.00')
+    expect(markup).toContain('DKK 9.50')
+    expect(markup).toContain('DKK 11.25')
+    expect(markup).toContain('DKK 14.00')
   })
 
   it('keeps collection-specific content as a thin addition to the shared details', () => {
@@ -81,8 +91,8 @@ describe('CardPriceDetails', () => {
     }
     const markup = renderPriceDetails({ card: secondaryOnlyCard, variant: 'Normal' })
 
-    expect(markup).toContain('EUR 12.34')
-    expect(markup).not.toContain('EUR 0.00')
+    expect(markup).toContain('DKK 12.34')
+    expect(markup).not.toContain('DKK 0.00')
   })
 })
 

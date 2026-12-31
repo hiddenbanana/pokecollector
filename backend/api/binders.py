@@ -1,3 +1,6 @@
+from schemas import BulkRemoveRequest, BulkRemoveResponse
+from services.card_list_removal import remove_card_list_entries
+from services.binder_allocations import trim_deck_allocations as _trim_deck_allocations
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy import func, or_
@@ -12,10 +15,13 @@ from api.collection import ensure_card_exists, _find_card_by_code, _annotate_sca
 from services import pokemon_api
 from services.card_fallbacks import apply_cross_language_fallbacks
 from services.card_upsert import upsert_card
+from services.card_image_overrides import decorate_cards_with_overrides
 from services.card_values import effective_market_price, normalize_price_field
 from services.card_visibility import visible_any_card_filter, visible_set_filter
 from services.card_list_names import normalize_card_list_name
 from services.collection_csv import normalize_collection_variant
+from services.collection_variants import CollectionVariant
+from services.csv_safety import csv_safe_cell, csv_unguard_cell
 from services.printing_detail_tags import printing_detail_keys
 from services.printing_details import normalize_printing_details, parse_printing_details_csv
 from services.binder_csv import BINDER_CSV_DUPLICATE_QUANTITY_ERROR, combine_binder_required_quantity
@@ -242,34 +248,6 @@ def _deck_plan_query(query, binder_type: str):
     return query
 
 
-def _trim_deck_allocations(
-    db: Session,
-    binder_id: int,
-    card_id: str,
-    required_quantity: int,
-) -> None:
-    """Keep exact Deck allocations at or below the matching plan quantity."""
-    allocations = db.query(BinderCard).filter(
-        BinderCard.binder_id == binder_id,
-        BinderCard.card_id == card_id,
-        BinderCard.collection_item_id.isnot(None),
-    ).order_by(BinderCard.id.asc()).with_for_update(of=BinderCard).all()
-    remaining = max(
-        sum(_safe_required_quantity(row.required_quantity) for row in allocations)
-        - max(int(required_quantity or 0), 0),
-        0,
-    )
-    for row in reversed(allocations):
-        if remaining == 0:
-            break
-        quantity = _safe_required_quantity(row.required_quantity)
-        removed = min(quantity, remaining)
-        if removed == quantity:
-            db.delete(row)
-        else:
-            row.required_quantity = quantity - removed
-        remaining -= removed
-
 
 def _ensure_card_gameplay_data(db: Session, card: Card | None) -> Card | None:
     """Fetch full TCGdex card data when a local card has no playable fingerprint yet."""
@@ -383,6 +361,8 @@ def _binder_card_summary(
         "images_small": card.images_small,
         "images_large": card.images_large,
         "custom_image_url": card.custom_image_url,
+        "custom_image_url_override": getattr(card, "custom_image_url_override", None),
+        "custom_image_proxy_url": getattr(card, "custom_image_proxy_url", None),
         "lang": card.lang or "en",
         "price_market": price,
         "price_low": card.price_low,
@@ -402,13 +382,17 @@ def _binder_card_summary(
         "name": card.name,
         "images_small": card.images_small,
         "images_large": card.images_large,
+        "custom_image_url": card.custom_image_url,
+        "custom_image_url_override": getattr(card, "custom_image_url_override", None),
+        "custom_image_proxy_url": getattr(card, "custom_image_proxy_url", None),
     }
     summary["has_scan_photo"] = bool(getattr(collection_item, "has_scan_photo", False))
     if collection_item:
         summary.update({
             "collection_item_id": collection_item.id,
             "variant": collection_item.variant,
-            "printing_details": [tag.name for tag in collection_item.printing_detail_tags],
+            "printing_details": [tag.value for tag in collection_item.printing_detail_tags],
+            "printing_effect": collection_item.printing_effect,
             "condition": collection_item.condition,
         })
     return summary
@@ -787,22 +771,25 @@ def convert_wishlist_binder_to_collection(
             0,
         )
 
-    entries_by_card: dict[str, list[BinderCard]] = {}
+    assignments = {}
+    assigned_by_item = {}
+    entries_by_card: dict[tuple[str, str | None], list[BinderCard]] = {}
     for entry in entries:
-        entries_by_card.setdefault(entry.card_id, []).append(entry)
-
-    assignments: dict[str, list[tuple[CollectionItem, int]]] = {}
+        entries_by_card.setdefault((entry.card_id, entry.required_variant), []).append(entry)
     shortages: list[str] = []
-    for card_id, card_entries in entries_by_card.items():
+    for card_id, card_entries in sorted(entries_by_card.items(), key=lambda pair: pair[0][1] is None):
         required = sum(_safe_required_quantity(entry.required_quantity) for entry in card_entries)
         remaining = required
         planned = []
-        for item in items_by_card.get(card_id, []):
+        for item in items_by_card.get(card_entries[0].card_id, []):
+            if card_entries[0].required_variant and normalize_collection_variant(item.variant) != card_entries[0].required_variant:
+                continue
             available = remaining_by_item.get(item.id, 0)
-            assigned = min(remaining, available, 99)
+            assigned = min(remaining, available, 99 - assigned_by_item.get(item.id, 0))
             if assigned <= 0:
                 continue
             planned.append((item, assigned))
+            assigned_by_item[item.id] = assigned_by_item.get(item.id, 0) + assigned
             remaining_by_item[item.id] = available - assigned
             remaining -= assigned
             if remaining == 0:
@@ -824,25 +811,30 @@ def convert_wishlist_binder_to_collection(
         )
 
     allocated_copies = 0
+    converted_by_item = {}
     for card_id, card_entries in entries_by_card.items():
         planned = assignments[card_id]
         entry = card_entries[0]
-        first_item, first_quantity = planned[0]
-        entry.card_id = first_item.card_id
-        entry.collection_item_id = first_item.id
-        entry.required_quantity = first_quantity
-        allocated_copies += first_quantity
+        entry_reused = False
+        for item, quantity in planned:
+            converted = converted_by_item.get(item.id)
+            if converted is not None:
+                converted.required_quantity += quantity
+            else:
+                converted = entry if not entry_reused else BinderCard(
+                    binder_id=binder.id, added_at=entry.added_at or datetime.datetime.utcnow())
+                entry_reused = True
+                converted.card_id = item.card_id
+                converted.collection_item_id = item.id
+                converted.required_quantity = quantity
+                converted.required_variant = None
+                db.add(converted)
+                converted_by_item[item.id] = converted
+            allocated_copies += quantity
+        if not entry_reused:
+            db.delete(entry)
         for duplicate in card_entries[1:]:
             db.delete(duplicate)
-        for item, quantity in planned[1:]:
-            db.add(BinderCard(
-                binder_id=binder.id,
-                card_id=item.card_id,
-                collection_item_id=item.id,
-                required_quantity=quantity,
-                added_at=entry.added_at or datetime.datetime.utcnow(),
-            ))
-            allocated_copies += quantity
 
     binder.binder_type = "collection"
     binder.is_public = False
@@ -968,6 +960,7 @@ def get_binder_cards(
         visible_any_card_filter(db, current_user.id, "all"),
     )
     binder_cards = _deck_plan_query(binder_cards_query, binder_type).order_by(BinderCard.added_at.desc()).all()
+    decorate_cards_with_overrides(db, current_user.id, [bc.card for bc in binder_cards if bc.card])
     _annotate_scan_photos(
         db,
         current_user,
@@ -996,6 +989,17 @@ def get_binder_cards(
     remaining_available_by_card = dict(available_collection_quantities)
     usage_counts = _collection_binder_usage_counts(db, current_user)
     unavailable_collection_item_ids = []
+    specific_finishes = binder_type == "wishlist" and any(entry.required_variant for entry in binder_cards)
+    if specific_finishes:
+        owned_items = db.query(CollectionItem).filter(
+            CollectionItem.user_id == current_user.id,
+            CollectionItem.card_id.in_([entry.card_id for entry in binder_cards]),
+        ).all()
+        for item in owned_items:
+            key = (item.card_id, normalize_collection_variant(item.variant))
+            quantity = max(int(item.quantity or 0), 0)
+            collection_quantities[key] = collection_quantities.get(key, 0) + quantity
+            remaining_available_by_card[key] = remaining_available_by_card.get(key, 0) + max(quantity - usage_counts.get(item.id, 0), 0)
     available_collection_item_quantities = {}
     if binder_type == "collection":
         owned_items = db.query(CollectionItem.id, CollectionItem.quantity).join(Card, Card.id == CollectionItem.card_id).filter(
@@ -1029,9 +1033,10 @@ def get_binder_cards(
     current_value = 0.0
     cost_to_complete = 0.0
 
-    for bc in binder_cards:
+    for bc in sorted(binder_cards, key=lambda entry: entry.required_variant is None):
         if not bc.card:
             continue
+        plan_key = (bc.card_id, bc.required_variant) if specific_finishes and bc.required_variant else bc.card_id
 
         # Check if in collection. New collection binders can point at an exact
         # CollectionItem so variants/conditions are represented correctly.
@@ -1046,7 +1051,7 @@ def get_binder_cards(
                 visible_any_card_filter(db, current_user.id, "all"),
             ).first()
         in_collection = (
-            int(collection_quantities.get(bc.card_id, 0) or 0) > 0
+            int(collection_quantities.get(plan_key, 0) or 0) > 0
             if binder_type in PLANNING_TYPES
             else col_item is not None
         )
@@ -1057,21 +1062,23 @@ def get_binder_cards(
 
         required_quantity = _safe_required_quantity(bc.required_quantity)
         collection_quantity = (
-            int(collection_quantities.get(bc.card_id, 0) or 0)
+            int(collection_quantities.get(plan_key, 0) or 0)
             if binder_type in PLANNING_TYPES
             else int(col_item.quantity or 0) if col_item else 0
         )
         if binder_type == "collection" and col_item:
             owned_quantity = required_quantity
         elif binder_type in PLANNING_TYPES:
-            available_quantity = int(remaining_available_by_card.get(bc.card_id, 0) or 0)
+            available_quantity = int(remaining_available_by_card.get(plan_key, 0) or 0)
             owned_quantity = min(required_quantity, available_quantity)
-            remaining_available_by_card[bc.card_id] = max(available_quantity - owned_quantity, 0)
+            remaining_available_by_card[plan_key] = max(available_quantity - owned_quantity, 0)
+            if specific_finishes and bc.required_variant:
+                remaining_available_by_card[bc.card_id] = max(remaining_available_by_card.get(bc.card_id, 0) - owned_quantity, 0)
         else:
             owned_quantity = int(available_collection_quantities.get(bc.card_id, 0) or 0)
         fulfilled_quantity = min(owned_quantity, required_quantity)
         missing_quantity = max(required_quantity - owned_quantity, 0)
-        price = effective_market_price(bc.card, col_item.variant if col_item else None, price_field) or 0
+        price = effective_market_price(bc.card, col_item.variant if col_item else bc.required_variant, price_field) or 0
 
         total_required_count += required_quantity
         owned_count += fulfilled_quantity
@@ -1083,6 +1090,9 @@ def get_binder_cards(
 
         card_dict = {
             "id": bc.card.id,
+            "tcg_card_id": bc.card.tcg_card_id,
+            "image_source_lang": bc.card.image_source_lang,
+            "is_custom": bc.card.is_custom,
             "name": bc.card.name,
             "set_id": bc.card.set_id,
             "number": bc.card.number,
@@ -1097,11 +1107,12 @@ def get_binder_cards(
             "collection_quantity": collection_quantity,
             "required_quantity": required_quantity,
             "missing_quantity": missing_quantity,
-            "variant": col_item.variant if col_item else None,
+            "variant": col_item.variant if col_item else bc.required_variant,
             "printing_details": (
-                [tag.name for tag in col_item.printing_detail_tags]
+                [tag.value for tag in col_item.printing_detail_tags]
                 if col_item else []
             ),
+            "printing_effect": col_item.printing_effect if col_item else None,
             "condition": col_item.condition if col_item else None,
             "lang": col_item.lang if col_item else (bc.card.lang or "en"),
             "collection_item_id": exact_col_item.id if exact_col_item else None,
@@ -1111,6 +1122,10 @@ def get_binder_cards(
             # annotate an owned collection item's photo the same way.
             "card": {
                 "id": bc.card.id,
+                "tcg_card_id": bc.card.tcg_card_id,
+                "lang": bc.card.lang or "en",
+                "image_source_lang": bc.card.image_source_lang,
+                "is_custom": bc.card.is_custom,
                 "name": bc.card.name,
                 "images_small": bc.card.images_small,
                 "images_large": bc.card.images_large,
@@ -1317,6 +1332,7 @@ def add_card_to_binder(
     required_quantity: int = 1,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
+    variant: CollectionVariant | None = None,
 ):
     """Add a card to a binder."""
     binder = db.query(Binder).filter(
@@ -1340,10 +1356,15 @@ def add_card_to_binder(
     )
     required_quantity = _safe_required_quantity(required_quantity)
 
+    if variant is not None and binder_type not in {"wishlist", "deck"}:
+        raise HTTPException(status_code=422, detail="Finish requirements apply only to planned Card Lists")
+    required_variant = normalize_collection_variant(variant) if variant is not None else None
+
     existing = db.query(BinderCard).filter(
         BinderCard.binder_id == binder_id,
         BinderCard.card_id == card_id,
         BinderCard.collection_item_id.is_(None),
+        BinderCard.required_variant == required_variant,
     ).first()
 
     if existing:
@@ -1355,6 +1376,7 @@ def add_card_to_binder(
         binder_id=binder_id,
         card_id=card_id,
         required_quantity=required_quantity,
+        required_variant=required_variant,
         added_at=datetime.datetime.utcnow(),
     )
     db.add(bc)
@@ -1623,7 +1645,7 @@ def update_binder_entry(
             )
 
     if binder_type in DECK_TYPES:
-        _trim_deck_allocations(db, binder.id, bc.card_id, next_quantity)
+        _trim_deck_allocations(db, binder.id, bc.card_id, next_quantity, bc.required_variant)
 
     bc.required_quantity = next_quantity
     db.commit()
@@ -1680,6 +1702,7 @@ def get_binder_entry_equivalent_prints(
             visible_any_card_filter(db, current_user.id, "all"),
         ).all()
         _annotate_scan_photos(db, current_user, collection_items)
+        decorate_cards_with_overrides(db, current_user.id, [item.card for item in collection_items])
 
         summaries = []
         for item in collection_items:
@@ -1728,6 +1751,7 @@ def get_binder_entry_equivalent_prints(
         Card.is_custom.is_(False),
         visible_any_card_filter(db, current_user.id, "all"),
     ).all()
+    decorate_cards_with_overrides(db, current_user.id, [source_card, *candidates])
 
     summaries = [
         _binder_card_summary(
@@ -1907,6 +1931,7 @@ def switch_binder_entry_card(
         BinderCard.binder_id == binder_id,
         BinderCard.card_id == target_card.id,
         BinderCard.collection_item_id.is_(None),
+        BinderCard.required_variant == bc.required_variant,
         BinderCard.id != bc.id,
     ).first()
     if existing:
@@ -2188,14 +2213,20 @@ def export_binder_csv(
                 continue
         set_ref = card.set_ref
         writer.writerow({
-            "set_code": (set_ref.abbreviation if set_ref and set_ref.abbreviation else card.set_id),
-            "number": card.number,
+            "set_code": csv_safe_cell(
+                set_ref.abbreviation if set_ref and set_ref.abbreviation else card.set_id
+            ),
+            "number": csv_safe_cell(card.number),
             "required_quantity": _safe_required_quantity(entry.required_quantity),
-            "lang": card.lang or "en",
-            "variant": entry.collection_item.variant if entry.collection_item else "",
-            "condition": entry.collection_item.condition if entry.collection_item else "",
-            "printing_details": (
-                "|".join(tag.name for tag in entry.collection_item.printing_detail_tags)
+            "lang": csv_safe_cell(card.lang or "en"),
+            "variant": csv_safe_cell(
+                entry.collection_item.variant if entry.collection_item else entry.required_variant or ""
+            ),
+            "condition": csv_safe_cell(
+                entry.collection_item.condition if entry.collection_item else ""
+            ),
+            "printing_details": csv_safe_cell(
+                "|".join(tag.value for tag in entry.collection_item.printing_detail_tags)
                 if entry.collection_item else ""
             ),
             "collection_item_id": entry.collection_item_id or "",
@@ -2271,7 +2302,7 @@ async def import_binder_csv(
     errors: List[str] = []
     row_count = 0
     validated_rows = []
-    planned_card_rows: dict[str, dict] = {}
+    planned_card_rows: dict[tuple[str, str | None], dict] = {}
     planned_collection_rows: dict[int, dict] = {}
     collection_item_usage_counts = _collection_binder_usage_counts(db, current_user)
     for row_number, row in enumerate(reader, start=2):
@@ -2286,9 +2317,9 @@ async def import_binder_csv(
             raise HTTPException(status_code=413, detail=f"CSV import is limited to {BINDER_CSV_MAX_ROWS} rows")
 
         try:
-            set_code = (row.get("set_code") or "").strip()
-            number = (row.get("number") or "").strip()
-            lang = normalize_tcgdex_language(row.get("lang") or "en")
+            set_code = csv_unguard_cell(row.get("set_code") or "").strip()
+            number = csv_unguard_cell(row.get("number") or "").strip()
+            lang = normalize_tcgdex_language(csv_unguard_cell(row.get("lang") or "en"))
             if not is_supported_tcgdex_language(lang):
                 failed += 1
                 errors.append(f"row {row_number}: lang must be one of: {', '.join(SUPPORTED_TCGDEX_LANGUAGES)}")
@@ -2315,10 +2346,10 @@ async def import_binder_csv(
                     CollectionItem.card_id == card.id,
                     CollectionItem.user_id == current_user.id,
                 )
-                requested_variant = (row.get("variant") or "").strip()
-                requested_condition = (row.get("condition") or "").strip()
+                requested_variant = csv_unguard_cell(row.get("variant") or "").strip()
+                requested_condition = csv_unguard_cell(row.get("condition") or "").strip()
                 requested_printing_details = (
-                    parse_printing_details_csv(row.get("printing_details"))
+                    parse_printing_details_csv(csv_unguard_cell(row.get("printing_details")))
                     if "printing_details" in row else None
                 )
                 requested_item_id = (row.get("collection_item_id") or "").strip()
@@ -2405,7 +2436,15 @@ async def import_binder_csv(
                 validated_rows.append(planned)
                 continue
 
-            planned_row = planned_card_rows.get(card.id)
+            required_variant = None
+            if binder_type in {"wishlist", "deck"} and csv_unguard_cell(row.get("variant") or "").strip():
+                required_variant = csv_unguard_cell(row.get("variant") or "").strip()
+                if required_variant not in {variant.value for variant in CollectionVariant}:
+                    failed += 1
+                    errors.append(f"row {row_number}: choose a canonical finish for this planned entry")
+                    continue
+            plan_key = (card.id, required_variant)
+            planned_row = planned_card_rows.get(plan_key)
             if planned_row:
                 try:
                     planned_row["required_quantity"] = combine_binder_required_quantity(
@@ -2422,6 +2461,7 @@ async def import_binder_csv(
                 BinderCard.binder_id == binder_id,
                 BinderCard.card_id == card.id,
                 BinderCard.collection_item_id.is_(None),
+                BinderCard.required_variant == required_variant,
             ).first()
             if existing:
                 try:
@@ -2446,7 +2486,8 @@ async def import_binder_csv(
                     "increment": required_quantity,
                     "required_quantity": required_quantity,
                 }
-            planned_card_rows[card.id] = planned_row
+            planned_row["required_variant"] = required_variant
+            planned_card_rows[plan_key] = planned_row
             validated_rows.append(planned_row)
         except ValueError as exc:
             failed += 1
@@ -2509,12 +2550,13 @@ async def import_binder_csv(
             })
             validated_rows.append(planned)
     else:
-        for card_id, planned in planned_card_rows.items():
+        for (card_id, required_variant), planned in planned_card_rows.items():
             increment = int(planned["increment"])
             existing = db.query(BinderCard).filter(
                 BinderCard.binder_id == binder_id,
                 BinderCard.card_id == card_id,
                 BinderCard.collection_item_id.is_(None),
+                BinderCard.required_variant == required_variant,
             ).first()
             base_quantity = _safe_required_quantity(existing.required_quantity) if existing else 0
             try:
@@ -2560,6 +2602,7 @@ async def import_binder_csv(
                 db.add(BinderCard(
                     binder_id=binder_id,
                     card_id=card.id,
+                    required_variant=item["required_variant"],
                     required_quantity=item["required_quantity"],
                     added_at=datetime.datetime.utcnow(),
                 ))
@@ -2605,9 +2648,10 @@ def remove_binder_entry(
                 BinderCard.card_id == bc.card_id,
                 BinderCard.collection_item_id.is_(None),
                 BinderCard.id != bc.id,
+                BinderCard.required_variant == bc.required_variant,
             ).all()
         )
-        _trim_deck_allocations(db, binder.id, bc.card_id, remaining_required)
+        _trim_deck_allocations(db, binder.id, bc.card_id, remaining_required, bc.required_variant)
     db.delete(bc)
     db.commit()
     return {"message": "Card removed from binder"}
@@ -2649,3 +2693,11 @@ def remove_card_from_binder(
         db.delete(bc)
     db.commit()
     return {"message": "Card removed from binder"}
+
+
+@router.post('/{binder_id}/entries/bulk-delete', response_model=BulkRemoveResponse)
+def bulk_remove_binder_entries(
+    binder_id: int, request: BulkRemoveRequest,
+    current_user: User = Depends(get_current_user), db: Session = Depends(get_db),
+):
+    return remove_card_list_entries(db, current_user.id, binder_id, request.item_ids, deck=False)

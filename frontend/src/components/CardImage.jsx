@@ -4,9 +4,11 @@
  *
  * Usage: <CardImage src={url} alt={card.name} className="w-full h-full object-cover" />
  */
-import { AlertTriangle, RefreshCw } from 'lucide-react'
+import { AlertTriangle } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
+import { useCardImageSource } from './useCardImageSource'
 import { useSettings } from '../contexts/SettingsContext'
+import { ARTWORK_RETRY_EVENT, artworkRetryAttempt, markArtworkMissing, markArtworkLoaded } from '../utils/artworkRetry'
 
 const CARD_BACK = '/cardback.jpg'
 const VIEWPORT_MARGIN = 300
@@ -92,6 +94,7 @@ function observeWebKitViewport(element, reveal) {
 
 export default function CardImage({
   src,
+  underlaySrc,
   alt,
   className,
   showName = false,
@@ -107,15 +110,26 @@ export default function CardImage({
   const [shouldLoad, setShouldLoad] = useState(() => (
     loading !== 'lazy' || typeof IntersectionObserver === 'undefined'
   ))
-  const [status, setStatus] = useState(() => ({ source: src, failed: false, loaded: false, attempt: 0 }))
+  const [status, setStatus] = useState(() => ({ source: src, failed: false, loaded: false, attempt: artworkRetryAttempt(src) }))
   const currentStatus = status.source === src
     ? status
-    : { source: src, failed: false, loaded: false, attempt: 0 }
+    : { source: src, failed: false, loaded: false, attempt: artworkRetryAttempt(src) }
   const { failed, loaded, attempt } = currentStatus
   const showOverlay = !src || showName
   const displaySrc = !src
     ? CARD_BACK
     : `${src}${attempt > 0 ? `${String(src).includes('?') ? '&' : '?'}retry=${attempt}` : ''}`
+
+  const artwork = useCardImageSource(displaySrc, shouldLoad)
+  // Use the same bearer-authenticated, account-isolated resolver as the primary
+  // image. A failed/denied primary must not be hidden by stale underlay bytes.
+  const hasUnderlay = Boolean(src && underlaySrc && underlaySrc !== src)
+  const underlay = useCardImageSource(underlaySrc, shouldLoad && hasUnderlay && !failed && !artwork.failed)
+
+  useEffect(() => {
+    if (!artwork.failed) return
+    setStatus({ source: src, failed: true, loaded: true, attempt })
+  }, [artwork.failed, src, attempt])
 
   useEffect(() => {
     if (shouldLoad) return undefined
@@ -157,7 +171,7 @@ export default function CardImage({
 
     const nextFailed = image.naturalWidth === 0
     setStatus(previous => {
-      const nextAttempt = previous.source === src ? previous.attempt : 0
+      const nextAttempt = previous.source === src ? previous.attempt : artworkRetryAttempt(src)
       if (
         previous.source === src
         && previous.loaded
@@ -172,71 +186,72 @@ export default function CardImage({
         attempt: nextAttempt,
       }
     })
-  }, [displaySrc, shouldLoad, src])
+  }, [displaySrc, artwork.src, shouldLoad, src])
 
   const handleError = () => {
     setStatus(previous => ({
       source: src,
       failed: true,
       loaded: true,
-      attempt: previous.source === src ? previous.attempt : 0,
+      attempt: previous.source === src ? previous.attempt : artworkRetryAttempt(src),
     }))
   }
 
-  const retry = (event) => {
-    event.preventDefault()
-    event.stopPropagation()
-    setStatus(previous => ({
+  useEffect(() => {
+    if (!failed) {
+      if (loaded) markArtworkLoaded(src)
+      return undefined
+    }
+    markArtworkMissing(src)
+    const retry = () => setStatus({
       source: src,
       failed: false,
       loaded: false,
-      attempt: previous.source === src ? previous.attempt + 1 : 1,
-    }))
-  }
+      attempt: artworkRetryAttempt(src),
+    })
+    window.addEventListener(ARTWORK_RETRY_EVENT, retry)
+    return () => window.removeEventListener(ARTWORK_RETRY_EVENT, retry)
+  }, [failed, loaded, src])
 
   return (
     <div ref={containerRef} className="unified-card-image relative w-full h-full bg-bg-elevated">
-      {!loaded && <div className="unified-card-skeleton absolute inset-0" aria-hidden />}
-      {shouldLoad && !failed && (
+      {!loaded && <div className={`unified-card-skeleton absolute inset-0${hasUnderlay ? ' unified-card-underlay' : ''}`} aria-hidden />}
+      {shouldLoad && hasUnderlay && !failed && !artwork.failed && !underlay.failed && underlay.src && (
+        <img
+          src={underlay.src}
+          alt=""
+          aria-hidden="true"
+          className={`unified-card-underlay pointer-events-none absolute inset-0 ${className || 'w-full h-full object-cover'}`}
+          style={style}
+          loading={loading}
+        />
+      )}
+      {shouldLoad && !failed && artwork.src && (
         <img
           ref={imageRef}
           key={`${src || CARD_BACK}-${attempt}`}
-          src={displaySrc}
+          src={artwork.src}
           alt={alt}
-          className={className || 'w-full h-full object-cover'}
-          style={{ ...(src ? {} : { opacity: 0.8 }), ...style }}
-          loading={loading === 'lazy' ? 'eager' : loading}
+          className={`${className || 'w-full h-full object-cover'}${hasUnderlay ? ' unified-card-image-crossfade relative' : ''}`}
+          style={{ ...(src ? {} : { opacity: 0.8 }), ...style, ...(hasUnderlay ? { opacity: loaded ? 1 : 0 } : {}) }}
+          loading={loading}
           onError={handleError}
           onLoad={() => setStatus(previous => ({
             source: src,
             failed: false,
             loaded: true,
-            attempt: previous.source === src ? previous.attempt : 0,
+            attempt: previous.source === src ? previous.attempt : artworkRetryAttempt(src),
           }))}
         />
       )}
       {failed && (
-        <div className="unified-card-image-error absolute inset-0 flex flex-col items-center justify-center gap-2 bg-bg-elevated p-3 text-center">
-          {!compactError && (
-            <>
-              <span className="grid h-10 w-10 place-items-center rounded-full border border-brand-red/40 bg-brand-red/15 text-brand-red">
-                <AlertTriangle size={18} aria-hidden />
-              </span>
-              <strong className="text-xs text-text-primary">{t('card.artworkUnavailable')}</strong>
-              <span className="text-[10px] leading-tight text-text-muted">{t('card.artworkUnavailableHint')}</span>
-            </>
-          )}
-          <button
-            type="button"
-            className={compactError
-              ? 'grid h-full w-full place-items-center text-brand-red focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand-red'
-              : 'btn-ghost mt-1 min-h-8 px-3 py-1.5 text-xs'}
-            onClick={retry}
-            aria-label={t('card.retryImage')}
-            title={compactError ? t('card.retryImage') : undefined}
-          >
-            {compactError ? <AlertTriangle size={14} aria-hidden /> : <><RefreshCw size={13} aria-hidden />{t('common.retry')}</>}
-          </button>
+        <div
+          className="unified-card-image-error pointer-events-none absolute inset-0 grid place-items-center bg-bg-elevated"
+          role="img"
+          aria-label={`${alt || ''}: ${t('card.artworkUnavailable')}`}
+          title={t('card.artworkUnavailable')}
+        >
+          <AlertTriangle size={compactError ? 14 : 20} className="max-h-full max-w-full text-text-muted" aria-hidden />
         </div>
       )}
       {!failed && showOverlay && alt && (

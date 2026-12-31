@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime
 import io
 import os
@@ -10,6 +11,7 @@ import uuid
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 from sqlalchemy import text
@@ -206,6 +208,8 @@ async def create_scan_job(
     uploads: list,
     *,
     batch_modes: list[bool] | None = None,
+    binder_id: int | None = None,
+    before_commit: Callable[[ScanJob], None] | None = None,
 ) -> ScanJob:
     """Validate and persist a job without retaining any original upload bytes."""
     if not uploads:
@@ -220,6 +224,7 @@ async def create_scan_job(
     now = datetime.datetime.utcnow()
     job = ScanJob(
         user_id=user_id,
+        binder_id=binder_id,
         status="pending",
         created_at=now,
         updated_at=now,
@@ -239,6 +244,10 @@ async def create_scan_job(
     )
 
     raw_total = 0
+    # The image work (decode, re-encode, write) takes CPU and disk time per
+    # photo, so it runs on worker threads: on the event loop it would stall
+    # every other request for as long as it took.
+    job_id = job.id
     try:
         for position, upload in enumerate(uploads):
             raw = await read_limited_upload(
@@ -246,8 +255,8 @@ async def create_scan_job(
                 remaining_job_bytes=MAX_JOB_BYTES - raw_total,
             )
             raw_total += len(raw)
-            sanitized = sanitize_image_bytes(raw)
-            relative_path, byte_size = store_sanitized_image(job.id, sanitized)
+            sanitized = await asyncio.to_thread(sanitize_image_bytes, raw)
+            relative_path, byte_size = await asyncio.to_thread(store_sanitized_image, job_id, sanitized)
             db.add(
                 ScanJobItem(
                     job_id=job.id,
@@ -266,6 +275,11 @@ async def create_scan_job(
                     updated_at=now,
                 )
             )
+        if before_commit is not None:
+            # Lets a caller stage rows (e.g. an idempotency record) in the same
+            # transaction as the job. Items must be visible to its queries.
+            db.flush()
+            before_commit(job)
         db.commit()
         db.refresh(job)
         return job

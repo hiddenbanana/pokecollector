@@ -1,13 +1,39 @@
-from pydantic import BaseModel, Field
-from typing import Optional, List, Any, Literal, Dict
+from pydantic import BaseModel, Field, field_validator
+from typing import Optional, List, Any, Literal, Dict, Annotated
 from datetime import datetime, date
 from services.collection_variants import CollectionVariant
+
+
+class PricingWarningsRequest(BaseModel):
+    card_ids: List[Annotated[str, Field(min_length=1, max_length=200)]] = Field(min_length=1, max_length=500)
+
+
+class PricingWarningCard(BaseModel):
+    id: str
+    name: str
+    number: str
+    rarity: Optional[str] = None
+    set_id: str
+    lang: str
+
+
+class PricingWarning(BaseModel):
+    code: Literal['shared_cardmarket_product'] = 'shared_cardmarket_product'
+    severity: Literal['possible_mismatch'] = 'possible_mismatch'
+    product_id: int
+    other_cards: List[PricingWarningCard]
+
+
+class PricingWarningsResponse(BaseModel):
+    warnings: Dict[str, List[PricingWarning]]
 
 
 class SetBase(BaseModel):
     id: str                             # Composite DB key: "sv1_en" / "sv1_zh-tw"
     tcg_set_id: Optional[str] = None   # Original TCGdex set ID: "sv1"
     name: str
+    translated_name: Optional[str] = None
+    translated_name_lang: Optional[str] = None
     series: Optional[str] = None
     release_date: Optional[str] = None
     total: int = 0
@@ -27,6 +53,7 @@ class SetBase(BaseModel):
 class CardBase(BaseModel):
     id: str
     tcg_card_id: Optional[str] = None
+    lang: Optional[str] = None
     name: str
     set_id: Optional[str] = None
     number: Optional[str] = None
@@ -57,6 +84,11 @@ class CardBase(BaseModel):
     image_source_lang: Optional[str] = None
     data_source_lang: Optional[str] = None
     custom_image_url: Optional[str] = None
+    # Viewer-scoped manual fallback. ``custom_image_url`` is the shared
+    # installation-wide value; these two only describe the signed-in viewer's
+    # own override and are null when they have none.
+    custom_image_url_override: Optional[str] = None
+    custom_image_proxy_url: Optional[str] = None
     is_custom: bool = False
     custom_owner_id: Optional[int] = None
     custom_owner_username: Optional[str] = None
@@ -89,6 +121,9 @@ class CardBase(BaseModel):
     price_tcg_holo_low: Optional[float] = None
     price_tcg_holo_mid: Optional[float] = None
     price_tcg_holo_market: Optional[float] = None
+    price_tcg_first_edition_market: Optional[float] = None
+    price_tcg_usd_to_eur: Optional[float] = None
+    tcgplayer_fallback_allowed: bool = False
     price_source_lang: Optional[str] = None
     # Variants
     variants_normal: Optional[bool] = None
@@ -127,6 +162,9 @@ class CustomCardUpdate(BaseModel):
 
 class CardCustomImageUpdate(BaseModel):
     custom_image_url: Optional[str] = None
+    # "user" edits the signed-in trainer's own fallback; "shared" edits the
+    # installation-wide value and is restricted to administrators.
+    scope: Literal["user", "shared"] = "user"
 
 
 class CardWithSet(CardBase):
@@ -144,6 +182,8 @@ class PrintingDetailTagUpdate(BaseModel):
 class PrintingDetailTagResponse(BaseModel):
     id: int
     name: str
+    value: Optional[str] = None
+    effect_key: Optional[str] = None
     usage_count: int = 0
     created_at: Optional[datetime] = None
 
@@ -190,6 +230,8 @@ class CollectionProductSourceResponse(BaseModel):
     active_quantity: int = 0
     initial_quantity: int = 0
     linked_at: Optional[datetime] = None
+    can_unlink: bool = False
+    unlink_blocked_reason: Optional[str] = None
 
 
 class CollectionItemResponse(BaseModel):
@@ -198,6 +240,8 @@ class CollectionItemResponse(BaseModel):
     quantity: int
     allocated_quantity: int = 0
     available_quantity: int = 0
+    mapped_treatment_available: bool = False
+    printing_effect: Optional[dict] = None
     condition: str
     variant: CollectionVariant = CollectionVariant.NORMAL
     printing_details: List[PrintingDetailTagResponse] = Field(default_factory=list)
@@ -214,6 +258,14 @@ class CollectionItemResponse(BaseModel):
 
     class Config:
         from_attributes = True
+
+
+class CollectionOfflineManifestResponse(BaseModel):
+    version: int = 1
+    user_id: int
+    items: List[CollectionItemResponse]
+    image_urls: List[str]
+    missing_artwork_card_ids: List[str]
 
 
 class WishlistItemCreate(BaseModel):
@@ -329,6 +381,7 @@ class DeckUpdate(BaseModel):
 class DeckEntryCreate(BaseModel):
     card_id: str
     required_quantity: int = Field(default=1, ge=1, le=99)
+    variant: CollectionVariant | None = None
 
 
 class DeckEntryUpdate(BaseModel):
@@ -347,6 +400,7 @@ class DeckAllocatedPrintResponse(BaseModel):
 class DeckEntryResponse(BaseModel):
     id: int
     card_id: str
+    variant: CollectionVariant | None = None
     required_quantity: int
     owned_quantity: int = 0
     shortage: int = 0
@@ -519,6 +573,7 @@ class ProductLedgerEntryResponse(BaseModel):
     card_number: Optional[str] = None
     variant: Optional[CollectionVariant] = None
     printing_details: List[str] = Field(default_factory=list)
+    printing_effect: Optional[dict] = None
     condition: Optional[str] = None
     lang: Optional[str] = None
     notes: Optional[str] = None
@@ -540,6 +595,7 @@ class ProductCardResponse(BaseModel):
     condition: Optional[str] = None
     variant: CollectionVariant = CollectionVariant.NORMAL
     printing_details: List[str] = Field(default_factory=list)
+    printing_effect: Optional[dict] = None
     lang: str = "en"
     purchase_price: Optional[float] = None
     linked_at: Optional[datetime] = None
@@ -660,6 +716,7 @@ class TradeItemResponse(BaseModel):
     card_number: Optional[str] = None
     variant: Optional[CollectionVariant] = None
     printing_details: List[str] = Field(default_factory=list)
+    printing_effect: Optional[dict] = None
     condition: Optional[str] = None
     lang: Optional[str] = None
     notes: Optional[str] = None
@@ -696,20 +753,67 @@ class TradeValuationRequest(BaseModel):
     incoming: List[TradeValuationItem] = Field(default_factory=list)
 
 
-class SyncLogResponse(BaseModel):
-    id: int
-    started_at: Optional[datetime] = None
-    finished_at: Optional[datetime] = None
-    cards_updated: int = 0
-    sets_updated: int = 0
-    status: str
-    error_message: Optional[str] = None
-
-    class Config:
-        from_attributes = True
-
-
 class ProfileUpdate(BaseModel):
     is_profile_public: Optional[bool] = None
     public_show_values: Optional[bool] = None
     wishlist_visibility: Optional[Literal["private", "trade_matches", "public"]] = None
+
+
+class BulkRemoveRequest(BaseModel):
+    item_ids: List[Annotated[int, Field(strict=True, gt=0)]] = Field(min_length=1, max_length=500)
+
+    @field_validator('item_ids')
+    @classmethod
+    def unique_item_ids(cls, values):
+        if len(values) != len(set(values)):
+            raise ValueError('item_ids must not contain duplicates')
+        return values
+
+
+class BulkRemoveResponse(BaseModel):
+    removed_ids: List[int]
+    removed_entries: int
+    removed_copies: int
+
+
+class ConfirmedAssignment(BaseModel):
+    assignment_id: Annotated[int, Field(strict=True, gt=0)]
+    list_id: Annotated[int, Field(strict=True, gt=0)]
+    item_id: Annotated[int, Field(strict=True, gt=0)]
+    quantity: Annotated[int, Field(strict=True, gt=0)]
+
+
+class ReleaseAssignmentsRequest(BulkRemoveRequest):
+    assignments: List[ConfirmedAssignment] = Field(min_length=1, max_length=5000)
+
+    @field_validator('assignments')
+    @classmethod
+    def unique_assignments(cls, values):
+        if len({v.assignment_id for v in values}) != len(values):
+            raise ValueError('assignments must not contain duplicates')
+        return values
+
+
+class ConfirmedProductLink(BaseModel):
+    product_id: Annotated[int, Field(strict=True, gt=0)]
+    product_card_id: Annotated[int, Field(strict=True, gt=0)]
+    collection_item_id: Annotated[int, Field(strict=True, gt=0)]
+    active_quantity: Annotated[int, Field(strict=True, ge=1, le=999)]
+
+
+class BulkProductUnlinkRequest(BaseModel):
+    links: List[ConfirmedProductLink] = Field(min_length=1, max_length=5000)
+
+    @field_validator('links')
+    @classmethod
+    def unique_product_links(cls, values):
+        ids = [link.product_card_id for link in values]
+        if len(ids) != len(set(ids)):
+            raise ValueError('links must not contain duplicate product_card_id values')
+        return values
+
+
+class BulkProductUnlinkResponse(BaseModel):
+    unlinked_ids: List[int]
+    unlinked_links: int
+    unlinked_copies: int

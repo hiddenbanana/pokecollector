@@ -3,58 +3,44 @@ import os
 import logging
 
 from services.exchange_rates import (
-    parse_frankfurter_v2_rate,
-    fallback_exchange_rate,
-    currency_symbol,
-    currency_decimals,
+    ExchangeRateError,
+    get_exchange_rate,
+    normalize_currency_code,
 )
 
 logger = logging.getLogger(__name__)
 
 
 def _get_telegram_credentials(db=None, user_id=None):
-    """Read Telegram credentials from user settings first, fallback to env vars."""
-    token = ""
-    chat_id = ""
+    """Read the effective credentials for a user, or the system-level fallback."""
     if db is not None and user_id is not None:
         try:
-            from models import UserSetting
-            token_row = db.query(UserSetting).filter(
-                UserSetting.user_id == user_id, UserSetting.key == "telegram_bot_token"
-            ).first()
-            chat_row = db.query(UserSetting).filter(
-                UserSetting.user_id == user_id, UserSetting.key == "telegram_chat_id"
-            ).first()
+            from services.telegram_credentials import resolve_telegram_credentials
+
+            credentials = resolve_telegram_credentials(db, user_id)
+        except Exception:
+            return "", ""
+        return credentials.token, credentials.chat_id
+
+    token = ""
+    chat_id = ""
+    # System-level notification (no user): global settings, then the environment.
+    if db is not None:
+        try:
+            from models import Setting
+            token_row = db.query(Setting).filter(Setting.key == "telegram_bot_token").first()
+            chat_row = db.query(Setting).filter(Setting.key == "telegram_chat_id").first()
             if token_row and token_row.value:
                 token = token_row.value
             if chat_row and chat_row.value:
                 chat_id = chat_row.value
         except Exception:
             pass
-    # If no user_id provided (system-level notification), try global settings + env
-    if not token and user_id is None:
-        if db is not None:
-            try:
-                from models import Setting
-                token_row = db.query(Setting).filter(Setting.key == "telegram_bot_token").first()
-                chat_row = db.query(Setting).filter(Setting.key == "telegram_chat_id").first()
-                if token_row and token_row.value:
-                    token = token_row.value
-                if chat_row and chat_row.value:
-                    chat_id = chat_row.value
-            except Exception:
-                pass
-        if not token:
-            token = os.getenv("TELEGRAM_BOT_TOKEN", "")
-        if not chat_id:
-            chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
+    if not token:
+        token = os.getenv("TELEGRAM_BOT_TOKEN", "")
+    if not chat_id:
+        chat_id = os.getenv("TELEGRAM_CHAT_ID", "")
     return token, chat_id
-
-
-def is_configured(db=None, user_id=None) -> bool:
-    """Check if Telegram is configured (from DB or env)."""
-    token, chat_id = _get_telegram_credentials(db, user_id=user_id)
-    return bool(token and chat_id)
 
 
 def send_message(text: str, db=None, user_id=None) -> bool:
@@ -76,71 +62,69 @@ def send_message(text: str, db=None, user_id=None) -> bool:
             response = client.post(url, json=payload)
             response.raise_for_status()
             return True
-    except Exception as e:
-        logger.error(f"Failed to send Telegram message: {e}")
+    except Exception as exc:
+        # The request URL contains the bot token; log only the failure class so
+        # the credential never reaches stdout or the downloadable debug log.
+        logger.error("Failed to send Telegram message (%s)", type(exc).__name__)
         return False
 
 
-def _format_user_amount(amount: float | None, currency: str, rate: float) -> str:
-    """Format an EUR-denominated amount into the user's currency string."""
-    converted = (amount or 0) * rate
-    return f"{currency_symbol(currency)}{converted:.{currency_decimals(currency)}f}"
-
-
-def _user_currency(db=None, user_id=None) -> str:
-    currency = "EUR"
-    if db is not None and user_id is not None:
-        try:
-            from models import UserSetting
-            row = db.query(UserSetting).filter(
-                UserSetting.user_id == user_id,
-                UserSetting.key == "currency",
-            ).first()
-            currency = (row.value if row and row.value else "EUR").upper()
-        except Exception:
-            currency = "EUR"
-    from services.exchange_rates import SUPPORTED_CURRENCIES
-    return currency if currency in SUPPORTED_CURRENCIES else "EUR"
-
-
-def _format_user_eur(amount: float, db=None, user_id=None) -> str:
-    currency = _user_currency(db, user_id)
-    if currency == "EUR":
-        return _format_user_amount(amount, "EUR", 1.0)
+def _get_user_currency(db=None, user_id=None) -> str | None:
+    if db is None or user_id is None:
+        return "EUR"
     try:
-        with httpx.Client(timeout=5.0) as client:
-            response = client.get(f"https://api.frankfurter.dev/v2/rate/EUR/{currency}")
-            response.raise_for_status()
-            rate = parse_frankfurter_v2_rate(response.json())
-    except Exception:
-        rate = fallback_exchange_rate("EUR", currency)
-    return _format_user_amount(amount, currency, rate)
+        from models import UserSetting
+        row = db.query(UserSetting).filter(
+            UserSetting.user_id == user_id,
+            UserSetting.key == "currency",
+        ).first()
+    except Exception as exc:
+        logger.warning("Could not read selected Telegram currency (%s)", type(exc).__name__)
+        return None
+
+    currency = row.value if row and row.value else "EUR"
+    try:
+        return normalize_currency_code(currency)
+    except ExchangeRateError:
+        return None
+
+
+def _get_eur_exchange_rate(currency: str | None) -> float | None:
+    if currency is None:
+        return None
+    try:
+        quote = get_exchange_rate("EUR", currency)
+        return float(quote["rate"])
+    except Exception as exc:
+        logger.warning(
+            "Could not resolve Telegram conversion for %s (%s)",
+            currency,
+            type(exc).__name__,
+        )
+        return None
+
+
+def _format_currency_amount(
+    amount: float, currency: str | None, rate: float | None
+) -> str:
+    if currency is None or rate is None:
+        return f"Unavailable ({currency or 'selected currency'})"
+    converted = float(amount or 0) * rate
+    return f"{currency} {converted:,.2f}"
 
 
 def send_price_alert(card_name: str, current_price: float, threshold: float, alert_type: str, db=None, user_id=None):
-    """Send a price alert notification."""
+    """Send both price values in the selected currency, or mark them unavailable."""
     emoji = "📈" if alert_type == "above" else "📉"
     direction = "above" if alert_type == "above" else "below"
+    currency = _get_user_currency(db=db, user_id=user_id)
+    rate = _get_eur_exchange_rate(currency)
 
     text = (
         f"{emoji} <b>Pokemon TCG Price Alert</b>\n\n"
         f"🃏 <b>{card_name}</b>\n"
-        f"Current price: <b>{_format_user_eur(current_price, db=db, user_id=user_id)}</b>\n"
-        f"Alert threshold ({direction}): <b>{_format_user_eur(threshold, db=db, user_id=user_id)}</b>\n\n"
+        f"Current price: <b>{_format_currency_amount(current_price, currency, rate)}</b>\n"
+        f"Alert threshold ({direction}): <b>{_format_currency_amount(threshold, currency, rate)}</b>\n\n"
         f"Check your collection! 🎯"
-    )
-    return send_message(text, db=db, user_id=user_id)
-
-
-def send_new_sets_notification(new_sets: list, db=None, user_id=None):
-    """Notify about newly detected sets."""
-    if not new_sets:
-        return False
-
-    sets_list = "\n".join([f"• {s['name']} ({s['series']})" for s in new_sets[:10]])
-    text = (
-        f"🆕 <b>New Pokemon Sets Detected!</b>\n\n"
-        f"{sets_list}\n\n"
-        f"Check your collection app to explore! 🎮"
     )
     return send_message(text, db=db, user_id=user_id)

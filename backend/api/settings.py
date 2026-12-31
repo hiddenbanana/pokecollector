@@ -4,7 +4,7 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel
 from api.auth import get_current_user
@@ -14,10 +14,12 @@ from models import CollectionCardPhoto, Setting, UserSetting, User
 from services.debug_logging import configure_debug_logging, get_debug_log_path
 from services.digital_sets import DIGITAL_SETS_SETTING_KEY, refresh_digital_catalogue_flags
 from services.exchange_rates import (
+    CurrencyMetadataUnavailable,
     ExchangeRateError,
-    fallback_exchange_rate,
+    ExchangeRateUnavailable,
+    get_currency_metadata,
+    get_exchange_rate as get_cached_exchange_rate,
     normalize_currency_pair,
-    parse_frankfurter_v2_rate,
 )
 from services.card_visibility import get_visible_filter_languages
 from services.public_profile_feature import PUBLIC_PROFILES_SETTING_KEY
@@ -26,18 +28,32 @@ from services.tcgdex_languages import (
     supported_tcgdex_language_payload,
     validate_tcgdex_sync_languages,
 )
+from services.sync_intervals import (
+    parse_full_sync_interval_days,
+    parse_price_sync_interval_minutes,
+)
 from services.scan_trace import (
     SCAN_DIAGNOSTICS_SETTING_KEY,
     delete_user_traces,
     trace_available,
     trace_deletion_available,
 )
+from services.telegram_credentials import (
+    CHAT_ID_KEY,
+    INTERNAL_SETTING_KEYS,
+    TOKEN_KEY,
+    USER_ORIGIN,
+    record_user_origin,
+    resolve_telegram_credentials,
+)
 
 from services.scan_providers import (
+    ANTHROPIC,
     DEFAULT_OPENAI_BASE_URL,
     GEMINI,
     OPENAI,
     MODEL_PATTERN,
+    SCANNER_API_KEY_SETTINGS,
     SCANNER_CUSTOM_MODEL_SETTINGS,
     SCANNER_CAPABILITY_SETTINGS,
     SCANNER_CAPABILITY_DEGRADED,
@@ -48,10 +64,10 @@ from services.scan_providers import (
     ScanProvider,
     ProviderRequestRejectedError,
     allowed_models,
+    anthropic_enabled,
     configured_provider_name,
     enabled_providers,
     image_part,
-    installation_model,
     openai_base_url,
     openai_enabled,
     openai_requires_key,
@@ -72,25 +88,11 @@ from services.scan_providers import (
 router = APIRouter()
 logger = logging.getLogger(__name__)
 PHOTO_PREFERENCE_SETTING_KEY = "prefer_own_card_photos"
-
-PER_USER_KEYS = {
-    "language", "currency", "price_primary", "price_display",
-    "set_overview_filters", "hidden_set_ids",
-    "telegram_bot_token", "telegram_chat_id", "telegram_enabled",
-    "price_alerts_enabled", "price_alert_threshold",
-    "gemini_api_key", "trainer_name", "portfolio_display_mode",
-    "openai_api_key",
-    SCANNER_PROVIDER_SETTING, *SCANNER_MODEL_SETTINGS.values(),
-    *SCANNER_REQUEST_TIMEOUT_SETTINGS.values(),
-    *SCANNER_CUSTOM_MODEL_SETTINGS.values(),
-    *SCANNER_CAPABILITY_SETTINGS.values(),
-    SCAN_DIAGNOSTICS_SETTING_KEY, PHOTO_PREFERENCE_SETTING_KEY,
-    SCANNER_GEMINI_FALLBACK_SETTING_KEY,
-}
+HOLO_EFFECTS_SETTING_KEY = "holo_effects_enabled"
+OFFLINE_COLLECTION_SETTING_KEY = "offline_collection_enabled"
 
 MANAGED_SCANNER_KEYS = {
-    "gemini_api_key",
-    "openai_api_key",
+    *SCANNER_API_KEY_SETTINGS.values(),
     SCANNER_PROVIDER_SETTING,
     *SCANNER_MODEL_SETTINGS.values(),
     *SCANNER_REQUEST_TIMEOUT_SETTINGS.values(),
@@ -115,13 +117,14 @@ class ScannerConfigurationUpdate(BaseModel):
 
 
 SCANNER_TEST_IMAGE_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAAFklEQVR4nGN4xvCfJMQw"
-    "qmFUw/DVAAC9iuUQ8Prt2QAAAABJRU5ErkJggg=="
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAYElEQVR4nO3PQQ0AIBDAMMC/"
+    "50MEj4ZkVbDtWbN+dnTAqwa0BrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0"
+    "BrQGtAa0BrQGtAa0BrQGtAa0BrQGtAa0C2IYAn6MoAmGAAAAAElFTkSuQmCC"
 )
 SCANNER_TEST_SECOND_IMAGE_B64 = (
-    "iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAA"
-    "AQBPJcTWAAAAGElEQVR4nGNk+MdAEmAhTfmohlENQ0kDAGoRATwbkCdPAAAAAElF"
-    "TkSuQmCC"
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAX0lEQVR4nO3PQQ0AIBDAsAP/"
+    "nkEEj4ZkVbCtOfO1rQNeNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaA1"
+    "oDWgNaA1oDWgNaA1oDWgNaA1oDWgNaBdUYYBf0t7CUEAAAAASUVORK5CYII="
 )
 
 # Settings that must not be written through the generic settings endpoints,
@@ -155,6 +158,8 @@ ADMIN_ONLY_KEYS = {
     "global_gemini_api_key",
     DIGITAL_SETS_SETTING_KEY,
     PUBLIC_PROFILES_SETTING_KEY,
+    # Read directly by services/scheduler.py and services/artwork_backfill.py.
+    "artwork_sweep_interval_hours", "artwork_sweep_batch_size",
 }
 
 # Admin-only keys whose VALUE is a secret and must never be returned to
@@ -166,6 +171,8 @@ DEFAULT_SETTINGS = {
     "trainer_name": "TRAINER",
     "full_sync_interval_days": "5",
     "price_sync_interval_minutes": "30",
+    "artwork_sweep_interval_hours": "6",
+    "artwork_sweep_batch_size": "40",
     "telegram_enabled": "false",
     "telegram_chat_id": "",
     "price_alerts_enabled": "false",
@@ -186,6 +193,8 @@ DEFAULT_SETTINGS = {
     PUBLIC_PROFILES_SETTING_KEY: "false",
     SCAN_DIAGNOSTICS_SETTING_KEY: "false",
     PHOTO_PREFERENCE_SETTING_KEY: "false",
+    HOLO_EFFECTS_SETTING_KEY: "true",
+    OFFLINE_COLLECTION_SETTING_KEY: "false",
     SCANNER_GEMINI_FALLBACK_SETTING_KEY: "false",
 }
 
@@ -200,13 +209,34 @@ def _normalize_tcgdex_sync_languages(value) -> str:
 def _coerce_setting_value(key: str, value) -> str:
     if key == "tcgdex_sync_languages":
         return _normalize_tcgdex_sync_languages(value)
+    if key == "price_sync_interval_minutes":
+        try:
+            return str(parse_price_sync_interval_minutes(value))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if key == "full_sync_interval_days":
+        try:
+            return str(parse_full_sync_interval_days(value))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
     if key in {
         "debug_mode", "cross_language_price_fallback",
         "cross_language_image_fallback", DIGITAL_SETS_SETTING_KEY,
         PUBLIC_PROFILES_SETTING_KEY, SCAN_DIAGNOSTICS_SETTING_KEY,
-        PHOTO_PREFERENCE_SETTING_KEY, SCANNER_GEMINI_FALLBACK_SETTING_KEY,
+        PHOTO_PREFERENCE_SETTING_KEY, HOLO_EFFECTS_SETTING_KEY, OFFLINE_COLLECTION_SETTING_KEY,
+        SCANNER_GEMINI_FALLBACK_SETTING_KEY,
     }:
         return "true" if str(value).lower() in {"true", "1", "yes", "on"} else "false"
+    if key in ("artwork_sweep_interval_hours", "artwork_sweep_batch_size"):
+        from services.artwork_backfill import MAX_SWEEP_BATCH_SIZE, MAX_SWEEP_INTERVAL_HOURS
+        maximum = MAX_SWEEP_BATCH_SIZE if key == "artwork_sweep_batch_size" else MAX_SWEEP_INTERVAL_HOURS
+        try:
+            parsed = int(str(value).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=422, detail=f"{key} must be a positive integer")
+        if not 1 <= parsed <= maximum:
+            raise HTTPException(status_code=422, detail=f"{key} must be an integer between 1 and {maximum}")
+        return str(parsed)
     if key == "portfolio_display_mode":
         normalized = str(value).strip().lower()
         if normalized not in {"portfolio_value", "capital_invested"}:
@@ -230,11 +260,6 @@ def _apply_setting_side_effect(db: Session, key: str, value: str) -> None:
         )
 
 
-def _is_admin(db: Session, user_id: int) -> bool:
-    user = db.query(User).filter(User.id == user_id).first()
-    return user is not None and user.role == "admin"
-
-
 def _get_user_settings(db: Session, user_id: int) -> dict:
     """Get all settings for a user: per-user from user_settings, global from settings."""
     result = {}
@@ -244,26 +269,33 @@ def _get_user_settings(db: Session, user_id: int) -> dict:
         if row.key in ADMIN_ONLY_KEYS:
             result[row.key] = row.value
 
-    # Load this user's own settings
+    # Resolve Telegram separately so server credentials never enter the response.
     for row in db.query(UserSetting).filter(UserSetting.user_id == user_id).all():
         if row.key not in MANAGED_SCANNER_KEYS:
             result[row.key] = row.value
 
-    is_admin = _is_admin(db, user_id)
+    for key in (TOKEN_KEY, CHAT_ID_KEY, *INTERNAL_SETTING_KEYS):
+        result.pop(key, None)
 
-    # Env var fallback ONLY for admin — other users get empty defaults
-    if is_admin:
-        if "telegram_bot_token" not in result:
-            env_token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-            if env_token:
-                result["telegram_bot_token"] = env_token
-        if "telegram_chat_id" not in result:
-            env_chat_id = os.environ.get("TELEGRAM_CHAT_ID", "")
-            if env_chat_id:
-                result["telegram_chat_id"] = env_chat_id
+    credentials = resolve_telegram_credentials(db, user_id)
+    user = db.query(User).filter(User.id == user_id).first()
+    is_admin = user is not None and user.role == "admin"
+    for key, value, source, variable in (
+        (TOKEN_KEY, credentials.token, credentials.token_source, "TELEGRAM_BOT_TOKEN"),
+        (CHAT_ID_KEY, credentials.chat_id, credentials.chat_id_source, "TELEGRAM_CHAT_ID"),
+    ):
+        result.pop(f"{key}_source", None)
+        if source:
+            result[f"{key}_source"] = source
+        # Preserve a legacy override's source without reflecting a matching
+        # server secret. Equality does not establish how the row was created.
+        matches_server = is_admin and value == os.environ.get(variable, "")
+        if source == USER_ORIGIN and not matches_server:
+            result[key] = value
 
     for key, value in DEFAULT_SETTINGS.items():
         result.setdefault(key, value)
+    result.setdefault("offline_collection_revision", "0")
     result["scan_diagnostics_available"] = "true" if trace_available() else "false"
     result["scan_diagnostics_deletion_available"] = (
         "true" if trace_deletion_available() else "false"
@@ -285,11 +317,11 @@ def get_settings(db: Session = Depends(get_db), current_user: User = Depends(get
 
 
 def _scanner_key_name(provider: str) -> str:
-    return "gemini_api_key" if provider == GEMINI else "openai_api_key"
+    return SCANNER_API_KEY_SETTINGS[provider]
 
 
 def _scanner_requires_key(provider: str) -> bool:
-    return provider == GEMINI or openai_requires_key()
+    return provider in {GEMINI, ANTHROPIC} or openai_requires_key()
 
 
 def _user_setting(db: Session, user_id: int, key: str) -> UserSetting | None:
@@ -336,6 +368,15 @@ def _administrator_scanner_summary() -> dict:
                 "models": allowed_models(OPENAI),
                 "requires_api_key": openai_requires_key(),
             },
+            {
+                "id": ANTHROPIC,
+                "label": provider_label(ANTHROPIC),
+                "enabled": anthropic_enabled(),
+                "endpoint_type": "hosted",
+                "endpoint": "Anthropic Messages API",
+                "models": allowed_models(ANTHROPIC),
+                "requires_api_key": True,
+            },
         ],
     }
 
@@ -365,7 +406,8 @@ def _scanner_configuration(db: Session, user_id: int, *, is_admin: bool = False)
             "api_key_configured": key_configured,
             "endpoint_type": (
                 "hosted"
-                if provider == GEMINI or openai_base_url() == DEFAULT_OPENAI_BASE_URL
+                if provider in {GEMINI, ANTHROPIC}
+                or openai_base_url() == DEFAULT_OPENAI_BASE_URL
                 else "custom"
             ),
             "key_help_url": provider_key_help_url(provider),
@@ -710,12 +752,34 @@ def get_tcgdex_filter_languages(db: Session = Depends(get_db), current_user: Use
 
 
 @router.put("/")
-def update_settings(data: dict, db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
+def update_settings(data: dict, db: Session = Depends(get_db), current_user: User = Depends(get_current_user), request: Request = None):
+    if "offline_collection_revision" in data:
+        raise HTTPException(status_code=422, detail="Offline preference revision is read-only")
+    if OFFLINE_COLLECTION_SETTING_KEY in data:
+        # Lock an existing account row, including on the first preference save.
+        # PostgreSQL's row lock orders revision reads and writes across tabs and
+        # workers; a timed-out older HTTP request cannot overwrite a newer save.
+        db.query(User).filter(User.id == current_user.id).with_for_update().first()
+        revision_row = db.query(UserSetting).filter(
+            UserSetting.user_id == current_user.id,
+            UserSetting.key == "offline_collection_revision",
+        ).populate_existing().first()
+        revision = revision_row.value if revision_row else "0"
+        expected = request.headers.get("x-offline-preference-revision") if request else None
+        if expected is not None and expected != revision:
+            raise HTTPException(status_code=409, detail="Offline preference changed; reload its revision and retry")
+        next_revision = str(int(revision) + 1)
+        if revision_row:
+            revision_row.value = next_revision
+        else:
+            db.add(UserSetting(user_id=current_user.id, key="offline_collection_revision", value=next_revision))
     if MANAGED_SCANNER_KEYS.intersection(data):
         raise HTTPException(
             status_code=409,
             detail="Use the atomic scanner configuration endpoint for scanner settings.",
         )
+    if INTERNAL_SETTING_KEYS.intersection(data):
+        raise HTTPException(status_code=422, detail="Internal setting")
     pending_side_effects = []
     for key, value in data.items():
         _refuse_dedicated_setting(key)
@@ -739,6 +803,7 @@ def update_settings(data: dict, db: Session = Depends(get_db), current_user: Use
                 row.value = coerced_value
             else:
                 db.add(UserSetting(user_id=current_user.id, key=key, value=coerced_value))
+        record_user_origin(db, current_user.id, key, coerced_value)
     for key, value in pending_side_effects:
         _apply_setting_side_effect(db, key, value)
     db.commit()
@@ -791,38 +856,35 @@ def delete_card_photos(
 
 @router.get("/telegram_status")
 def get_telegram_status(db: Session = Depends(get_db), current_user: User = Depends(get_current_user)):
-    settings = _get_user_settings(db, current_user.id)
-    token = settings.get("telegram_bot_token", "")
-    chat_id = settings.get("telegram_chat_id", "")
-    return {"configured": bool(token and chat_id)}
+    credentials = resolve_telegram_credentials(db, current_user.id)
+    return {"configured": bool(credentials.token and credentials.chat_id)}
 
 
 @router.get("/exchange-rate")
 def get_exchange_rate(
     from_currency: str = Query(alias="from"),
     to_currency: str = Query(alias="to"),
-    _current_user: User = Depends(get_current_user),
 ):
     try:
         source, target = normalize_currency_pair(from_currency, to_currency)
     except ExchangeRateError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from None
-
-    fallback_rate = fallback_exchange_rate(source, target)
-    if source == target:
-        return {"from": source, "to": target, "rate": fallback_rate, "fallback": False}
+    if source not in {"EUR", "USD"}:
+        raise HTTPException(status_code=422, detail="Unsupported conversion base")
 
     try:
-        response = httpx.get(
-            f"https://api.frankfurter.dev/v2/rate/{source}/{target}",
-            timeout=8,
-        )
-        response.raise_for_status()
-        rate = parse_frankfurter_v2_rate(response.json())
-        return {"from": source, "to": target, "rate": rate, "fallback": False}
-    except Exception as exc:
-        logger.warning("Failed to fetch exchange rate %s to %s: %s", source, target, exc)
-        return {"from": source, "to": target, "rate": fallback_rate, "fallback": True}
+        quote = get_cached_exchange_rate(source, target)
+    except ExchangeRateUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
+    return {"from": source, "to": target, **quote}
+
+
+@router.get("/currencies")
+def get_currencies(_current_user: User = Depends(get_current_user)):
+    try:
+        return get_currency_metadata()
+    except CurrencyMetadataUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from None
 
 
 @router.get("/{key}")
@@ -837,9 +899,18 @@ def get_setting(key: str, db: Session = Depends(get_db), current_user: User = De
         days = int(settings.get("full_sync_interval_days", "5"))
         return {"key": key, "value": str(days * 24)}
     settings = _get_user_settings(db, current_user.id)
+    source = settings.get(f"{key}_source")
     if key in settings:
-        return {"key": key, "value": settings[key]}
-    raise HTTPException(status_code=404, detail=f"Setting {key} not found")
+        payload = {"key": key, "value": settings[key]}
+    elif source:
+        # The value is deliberately withheld (for example a token coming from
+        # the environment); report where it came from so the UI can explain it.
+        payload = {"key": key, "value": "", "source": source}
+    else:
+        raise HTTPException(status_code=404, detail=f"Setting {key} not found")
+    if source and "source" not in payload:
+        payload["source"] = source
+    return payload
 
 
 @router.post("/{key}")
@@ -849,6 +920,8 @@ def set_setting(key: str, body: dict, db: Session = Depends(get_db), current_use
             status_code=409,
             detail="Use the atomic scanner configuration endpoint for scanner settings.",
         )
+    if key in INTERNAL_SETTING_KEYS:
+        raise HTTPException(status_code=422, detail="Internal setting")
     _refuse_dedicated_setting(key)
     value = _coerce_setting_value(key, body.get("value", ""))
     if key in ADMIN_ONLY_KEYS:
@@ -870,5 +943,6 @@ def set_setting(key: str, body: dict, db: Session = Depends(get_db), current_use
             db.add(UserSetting(user_id=current_user.id, key=key, value=value))
     if key in ADMIN_ONLY_KEYS:
         _apply_setting_side_effect(db, *pending_side_effect)
+    record_user_origin(db, current_user.id, key, value)
     db.commit()
     return {"key": key, "value": value}

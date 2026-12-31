@@ -2,16 +2,19 @@ import clsx from 'clsx'
 import { useSettings } from '../contexts/SettingsContext'
 import { tcgdexLanguageLabel } from '../utils/tcgdexLanguages'
 import { providerLabel } from '../utils/providerLabel'
+import { getCardFallbackQuote } from '../utils/prices'
 
 const sourceLabel = (lang) => (lang ? tcgdexLanguageLabel(lang) : '')
 
 export default function FallbackBadges({ card, className = '', compact = false, variant = 'default' }) {
-  const { t } = useSettings()
+  const { t, pricePrimaryField } = useSettings()
   if (!card) return null
   const dataLang = card.data_source_lang
-  const priceLang = card.price_source_lang
+  const tcgplayer = getCardFallbackQuote(card, pricePrimaryField).source === 'tcgplayer'
+  const priceLang = tcgplayer ? 'en' : card.price_source_lang
+  const priceLabel = tcgplayer ? 'TCGplayer (EN)' : sourceLabel(priceLang)
   const imageLang = card.image_source_lang
-  const hasCustomImage = Boolean(card.custom_image_url) && !(card.images_small || card.images_large || card.images?.small || card.images?.large || card.image)
+  const hasCustomImage = Boolean(card.custom_image_url_override || card.custom_image_url) && !(card.images_small || card.images_large || card.images?.small || card.images?.large || card.image)
   const provider = card.data_source_provider
   if (!dataLang && !priceLang && !imageLang && !hasCustomImage && !provider) return null
 
@@ -22,7 +25,7 @@ export default function FallbackBadges({ card, className = '', compact = false, 
   const badgeClass = (tone) => clsx(
     baseClass,
     'font-bold whitespace-nowrap',
-    overlay && 'shadow-[0_1px_3px_rgba(0,0,0,0.85)] backdrop-blur-sm',
+    overlay && 'shadow-[0_1px_3px_rgba(0,0,0,0.85)] backdrop-blur-xs',
     tone === 'data' && (overlay
       ? 'bg-purple-950/95 text-purple-50 border border-purple-200/80'
       : 'bg-purple-500/15 text-purple-300 border border-purple-500/30'),
@@ -71,10 +74,10 @@ export default function FallbackBadges({ card, className = '', compact = false, 
       {priceLang && (
         <span
           className={badgeClass('price')}
-          title={t('fallback.priceFrom').replace('{lang}', sourceLabel(priceLang))}
+          title={t('fallback.priceFrom').replace('{lang}', priceLabel)}
         >
           <span className={dotClass('price')} aria-hidden />
-          {t('fallback.price')} {sourceLabel(priceLang)}
+          {t('fallback.price')} {priceLabel}
         </span>
       )}
       {imageLang && (

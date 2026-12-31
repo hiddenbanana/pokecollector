@@ -18,14 +18,6 @@ export const PRODUCT_PERIODS = [
   { key: 'total', de: 'Gesamt', en: 'Total' },
 ]
 
-// Maps period key → Card DB price field
-export const PERIOD_PRICE_FIELD = {
-  '1d': 'price_avg1',
-  '7d': 'price_avg7',
-  '30d': 'price_avg30',
-  'total': 'price_trend',
-}
-
 // Maps period key → days (for top-movers API)
 export const PERIOD_DAYS = {
   '1d': 1,
@@ -77,7 +69,7 @@ export default function PeriodSelector({ value, onChange, periods = CARD_PERIODS
                 'min-h-[36px] whitespace-nowrap rounded-md font-semibold transition-all duration-150 touch-manipulation',
                 size === 'sm' ? 'px-2.5 py-1 text-xs' : 'px-4 py-1.5 text-sm',
                 isActive
-                  ? 'bg-brand-red text-white shadow-sm'
+                  ? 'bg-brand-red text-white shadow-xs'
                   : 'text-text-muted hover:text-text-primary hover:bg-bg-elevated'
               )}
             >

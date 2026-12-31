@@ -1,3 +1,4 @@
+import WindowedCardGrid from '../WindowedCardGrid'
 import { CollectionCardDisplay } from '../CollectionCardImage'
 import { CardDisplay, CardRequirementProgress, withCollectionItemState } from '../card-system'
 import { getEffectiveCardPrice } from '../../utils/prices'
@@ -12,13 +13,13 @@ export default function CardListGallery({
   pricePrimaryField,
   publicQuantityLabel,
   publicDetailLabel,
+  selection,
 }) {
   const planned = mode === 'planned'
   const publicView = mode === 'public'
 
   return (
-    <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 md:grid-cols-6 lg:grid-cols-8" data-testid="card-list-gallery">
-      {entries.map((entry, index) => {
+    <WindowedCardGrid className="grid grid-cols-3 gap-2 sm:grid-cols-4 sm:gap-3 md:grid-cols-6 lg:grid-cols-8" data-testid="card-list-gallery" items={entries} renderItem={(entry, index) => {
         const card = entry.card || entry
         const requiredQuantity = Math.max(1, Number(entry.required_quantity ?? card.required_quantity ?? card.quantity) || 1)
         const ownedQuantity = Math.min(requiredQuantity, Math.max(0, Number(entry.available_quantity ?? entry.owned_quantity ?? card.owned_quantity) || 0))
@@ -60,27 +61,27 @@ export default function CardListGallery({
             key={entry.binder_card_id || entry.id || card.id}
             item={collectionItem}
             card={displayCard}
-            price={price > 0 ? formatPrice(price) : null}
+            price={entry.finish_requirements?.length > 1 ? null : price > 0 ? formatPrice(price) : null}
             variantEffectSource={entry.display_variant || variant || card}
-            showStateIndicators={!planned}
+            showStateIndicators
             dimWhenUnowned={planned}
-            stateIndicatorProps={!planned ? {
-              card: withCollectionItemState(displayCard, stateItem),
+            completionFraction={planned ? ownedQuantity / requiredQuantity : undefined}
+            stateIndicatorProps={{
+              card: planned ? displayCard : withCollectionItemState(displayCard, stateItem),
+              requiredVariants: planned || entry.finish_requirements?.length > 1 ? (entry.finish_requirements || [entry]).filter(row => row.variant).map(row => ({ variant: row.variant, quantity: row.required_quantity || 1 })) : undefined,
               alwaysShowQuantity: true,
               showWishlist: false,
-            } : undefined}
+            }}
             captionAccessory={planned ? (
-              <CardRequirementProgress
-                ownedQuantity={ownedQuantity}
-                requiredQuantity={requiredQuantity}
-                progressLabel={progressLabel}
-              />
+              <CardRequirementProgress ownedQuantity={ownedQuantity} requiredQuantity={requiredQuantity} progressLabel={progressLabel} />
             ) : undefined}
-            onClick={() => onOpen(entry, index)}
+            onClick={selection?.active ? undefined : () => onOpen?.(entry, index)}
+            onSelect={selection?.active ? () => selection.toggle(entry) : undefined}
+            selected={selection?.selectedIds.has(entry.binder_card_id ?? entry.id) || false}
+            unavailableReason={selection?.active && selection.locked ? t('common.loading') : undefined}
             actionLabel={label?.('cardListPicker.openCard', { name: card.name || card.id })}
           />
         )
-      })}
-    </div>
+      }} />
   )
 }

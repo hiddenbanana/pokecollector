@@ -1,10 +1,15 @@
-import { useState, useMemo, useRef, useEffect } from 'react'
+import { bulkRemoveBinderEntries } from '../api/client'
+import BinderIcon from '../components/card-lists/BinderIcon'
+import { useBulkRemoval } from '../hooks/useBulkRemoval'
+import BulkRemovalToolbar, { BulkRemovalToggle, BulkRemovalActions } from '../components/BulkRemovalToolbar'
+import { useState, useRef, useEffect } from 'react'
 import { useParams, useNavigate } from 'react-router-dom'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, Plus, Trash2, Package, Star, Download, Upload, X, Heart, HelpCircle } from 'lucide-react'
+import { ArrowLeft, Plus, Minus, Trash2, Package, Star, Download, Upload, X, Heart, HelpCircle } from 'lucide-react'
 import { getBinderCards, removeCardFromBinder, removeBinderEntry, addCardToBinder, addCollectionItemToBinder, getCollection, updateBinderEntry, getBinderEntryEquivalentPrints, getBinderPrintOptimization, applyBinderPrintOptimization, switchBinderEntryCard, addBinderEntryToWishlist, addBinderCardsToWishlist, convertWishlistBinderToCollection, convertCollectionBinderToWishlist, importBinderCsv, exportBinderCsv, getApiErrorMessage } from '../api/client'
 import { useSettings } from '../contexts/SettingsContext'
 import toast from 'react-hot-toast'
+import clsx from 'clsx'
 import { hasCatalogueImage, resolveCardImageUrl } from '../utils/imageUrl'
 import { normalizeSearchText, textIncludes } from '../utils/textSearch'
 import { tcgdexLanguageLabel } from '../utils/tcgdexLanguages'
@@ -20,10 +25,11 @@ import BinderCsvImportModal, { downloadBinderCsvTemplate } from '../components/b
 import CardSelectionQuantityModal from '../components/card-system/CardSelectionQuantityModal'
 import CardListPicker from '../components/card-lists/CardListPicker'
 import CardListGallery from '../components/card-lists/CardListGallery'
+import { groupPlannedEntries } from '../components/card-lists/groupPlannedEntries'
+import { FinishBadge } from '../components/CardStateIndicators'
 import { useDynamicFilterUrlState } from '../hooks/useDynamicFilterUrlState'
 import PrintingDetailBadges from '../components/PrintingDetailBadges'
 
-const SPRITE_BASE_URL = 'https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-v/black-white/animated'
 const BINDER_FILTER_DEFINITIONS = {
   binderFilterSet: { param: 'binder_set', default: '' },
   binderFilterStatus: { param: 'binder_status', default: '' },
@@ -85,7 +91,7 @@ export default function BinderDetail() {
   const preferOwnPhotos = settings.prefer_own_card_photos === 'true'
   const selectedCardOwnPhoto = showsOwnPhoto(selectedCardPhotoItem, selectedCard, preferOwnPhotos)
   const selectedCardPhotoUrl = useCollectionPhotoUrl(selectedCardPhotoItem, { eager: true })
-  const selectedCardHasReference = hasCatalogueImage(selectedCard) || Boolean(selectedCard?.custom_image_url)
+  const selectedCardHasReference = hasCatalogueImage(selectedCard) || Boolean(selectedCard?.custom_image_url || selectedCard?.custom_image_url_override)
   const selectedCardDefaultSource = selectedCardOwnPhoto ? 'own' : 'catalogue'
   const selectedCardImage = selectedImageSource === 'own' && selectedCardPhotoUrl
     ? selectedCardPhotoUrl
@@ -123,9 +129,9 @@ export default function BinderDetail() {
   const pickerSelectionMutation = useMutation({
     mutationFn: async ({ items }) => {
       const pickerIds = items.map(item => item.id)
-      const requests = items.map(({ id, quantity }) => (
+      const requests = items.map(({ id, quantity, variant }) => (
         isWishlist
-          ? addCardToBinder(parseInt(binderId), id, quantity)
+          ? addCardToBinder(parseInt(binderId), id, quantity, variant)
           : addCollectionItemToBinder(parseInt(binderId), id, quantity)
       ))
       const results = await Promise.allSettled(requests)
@@ -367,9 +373,6 @@ export default function BinderDetail() {
     if (binderType === 'deck') navigate(`/decks/${binderId}`, { replace: true })
   }, [binderId, binderType, navigate])
 
-  if (isLoading) return <div className="skeleton h-64 rounded-xl" />
-  if (binderType === 'deck') return <div className="skeleton h-64 rounded-xl" />
-
   const cards = data?.cards || []
   const unavailableCollectionItemIds = new Set(data?.unavailable_collection_item_ids || [])
   const ownedCount = data?.owned_count ?? cards.reduce((sum, c) => sum + Math.min(c.owned_quantity || 0, c.required_quantity || 1), 0)
@@ -402,6 +405,15 @@ export default function BinderDetail() {
     return true
   }), binderSortBy, { isWishlist })
 
+  const bulkRemoval = useBulkRemoval({
+    items: visibleCards, kind: 'binder', scopeKey: `binder:${binderId}`, t,
+    remove: ids => bulkRemoveBinderEntries(binderId, ids),
+    blocked: removeMutation.isPending || updateEntryMutation.isPending || importMutation.isPending || applyPrintOptimizationMutation.isPending,
+  })
+
+  if (isLoading) return <div className="skeleton h-64 rounded-xl" />
+  if (binderType === 'deck') return <div className="skeleton h-64 rounded-xl" />
+
   const changeRequiredQuantity = (card, delta) => {
     const maximum = isCollection ? (card.max_assignable_quantity || 1) : 99
     const next = Math.max(1, Math.min(maximum, (card.required_quantity || 1) + delta))
@@ -426,17 +438,17 @@ export default function BinderDetail() {
   }
 
   return (
-    <div className="space-y-4 pb-2">
+    <div className={`space-y-4 ${bulkRemoval.active ? 'pb-48 lg:pb-6' : 'pb-6'}`}>
       <button onClick={() => navigate('/binders')} className="btn-ghost text-sm py-1.5">
         <ArrowLeft size={14} /> {t('nav.binders')}
       </button>
 
-      <div className="flex items-start justify-between gap-3 flex-wrap">
+      <header className={`flex items-start justify-between gap-3 flex-wrap ${bulkRemoval.active ? 'lg:sticky lg:top-3 lg:z-30' : ''}`}>
         <div className="min-w-0">
           <div className="flex items-center gap-2 flex-wrap">
             <div className="w-3 h-3 rounded-full flex-shrink-0" style={{ backgroundColor: binder?.color }} />
             {binder?.icon_pokemon_id ? (
-              <img src={`${SPRITE_BASE_URL}/${binder.icon_pokemon_id}.gif`} alt="" className="h-8 w-8 pixelated flex-shrink-0" loading="lazy" />
+              <BinderIcon binder={binder} size={32} />
             ) : isWishlist ? (
               <Star size={20} className="flex-shrink-0" style={{ color: binder?.color }} />
             ) : (
@@ -452,7 +464,9 @@ export default function BinderDetail() {
           {binder?.description && <p className="text-sm text-text-secondary mt-1">{binder.description}</p>}
           <p className="text-xs text-text-muted mt-1">{formatBinderCountSummary(totalCount, uniqueCount, t)}</p>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
+        <BulkRemovalActions selection={bulkRemoval} empty={visibleCards.length === 0}>
+          <div className="flex items-center gap-2 flex-wrap">
+          <BulkRemovalToggle selection={bulkRemoval} empty={visibleCards.length === 0} />
           <button
             onClick={() => {
               if (showSearch) clearPickerSelection()
@@ -514,7 +528,8 @@ export default function BinderDetail() {
           </button>
           <input ref={fileInputRef} type="file" accept=".csv,text/csv" className="hidden" onChange={handleImportFile} />
         </div>
-      </div>
+        </BulkRemovalActions>
+      </header>
 
       <div className={isWishlist ? "grid grid-cols-2 md:grid-cols-5 gap-2" : "grid grid-cols-2 md:grid-cols-4 gap-2"}>
         <div className="card p-3"><p className="text-xs text-text-muted">{t('binderTypes.required')}</p><p className="text-lg font-bold text-text-primary">{totalCount}</p></div>
@@ -572,7 +587,8 @@ export default function BinderDetail() {
         open={showSearch}
         title={isWishlist ? t('binderTypes.addAnyCard') : t('binderTypes.addFromCollection')}
         collection={collectionData || []}
-        existingCardIds={cards.map(card => card.id)}
+        existingCardIds={isWishlist ? [] : cards.map(card => card.id)}
+        chooseFinish={isWishlist}
         unavailableCollectionItemIds={unavailableCollectionItemIds}
         maxQuantityById={availableCollectionItemQuantities}
         selectionMode={isWishlist ? 'card' : 'collection-item'}
@@ -612,7 +628,7 @@ export default function BinderDetail() {
                 showBinderProgress={isWishlist}
               />
               {isCollection && <div className="mt-3 flex items-center gap-2 border-t border-border pt-3">
-                <span className="inline-flex flex-shrink-0 items-center rounded-full bg-green/80 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white shadow-sm">
+                <span className="inline-flex flex-shrink-0 items-center rounded-full bg-green/80 px-1.5 py-0.5 text-[10px] font-bold leading-none text-white shadow-xs">
                   2x
                 </span>
                 <span className="text-xs leading-tight text-text-secondary">
@@ -623,6 +639,8 @@ export default function BinderDetail() {
           )}
         </>
       )}
+
+      <BulkRemovalToolbar selection={bulkRemoval} kind="binder" empty={visibleCards.length === 0} />
 
       {cards.length > 0 && (
         <div className="card p-3 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2">
@@ -673,9 +691,10 @@ export default function BinderDetail() {
         <div className="card text-center py-12 text-text-muted">{t('common.noResults')}</div>
       ) : (
         <CardListGallery
-          entries={visibleCards}
+          entries={isWishlist && !bulkRemoval.active ? groupPlannedEntries(visibleCards) : visibleCards}
+          selection={bulkRemoval}
           mode={isWishlist ? 'planned' : 'physical'}
-          onOpen={card => setSelectedCard(card)}
+          onOpen={card => setSelectedCard(card.finish_requirements?.[0] || card)}
           t={t}
           formatPrice={formatPrice}
           pricePrimaryField={pricePrimaryField}
@@ -694,7 +713,7 @@ export default function BinderDetail() {
       )}
 
       {showPrintOptimizer && (
-        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm md:flex md:items-center md:justify-center md:bg-black/80" onClick={() => setShowPrintOptimizer(false)}>
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs md:flex md:items-center md:justify-center md:bg-black/80" onClick={() => setShowPrintOptimizer(false)}>
           <div
             className="fixed bottom-0 left-0 right-0 rounded-t-2xl max-h-[90dvh] overflow-y-auto bg-bg-surface border-t border-border md:static md:rounded-2xl md:border md:max-w-3xl md:w-full md:max-h-[85vh]"
             onClick={e => e.stopPropagation()}
@@ -883,13 +902,28 @@ export default function BinderDetail() {
           {selectedCardTab === 'binder' && (
             <div className="space-y-4">
                 <div className="space-y-3 text-sm">
-                  <div className="grid grid-cols-2 gap-2">
+                  {isWishlist && <div className="space-y-2">
+                    {cards.filter(entry => entry.id === selectedCard.id).map(entry => (
+                      <div key={entry.binder_card_id} data-finish-requirement={entry.variant || 'any'} className="rounded-lg border border-border p-3">
+                        <button type="button" className="btn-ghost mb-2 px-2 py-1" aria-label={entry.variant || t('binderTypes.anyFinish')} aria-pressed={entry.binder_card_id === selectedCard.binder_card_id} onClick={() => setSelectedCard(entry)}>
+                          {entry.variant ? <FinishBadge variant={entry.variant} showQuantity={false} /> : null}
+                          {entry.variant || t('binderTypes.anyFinish')}
+                        </button>
+                        <dl className="grid grid-cols-3 gap-2 text-xs">
+                          {[['required', entry.required_quantity || 1], ['owned', entry.owned_quantity || 0], ['missing', entry.missing_quantity || 0]].map(([key, value]) => (
+                            <div key={key}><dt className="text-text-muted">{t(`binderTypes.${key}`)}</dt><dd className="font-bold text-text-primary">{value}</dd></div>
+                          ))}
+                        </dl>
+                      </div>
+                    ))}
+                  </div>}
+                  {!isWishlist && <div className="grid grid-cols-2 gap-2">
                     <div className="rounded-lg bg-bg-card p-2"><p className="text-xs text-text-muted">{t('binderTypes.owned')}</p><p className="font-bold text-green">{isCollection ? (selectedCard.collection_quantity || 0) : (selectedCard.owned_quantity || 0)}</p></div>
                     <div className="rounded-lg bg-bg-card p-2"><p className="text-xs text-text-muted">{t('binderTypes.missing')}</p><p className="font-bold text-brand-red">{selectedCard.missing_quantity || 0}</p></div>
-                  </div>
+                  </div>}
                   {(isWishlist || (isCollection && selectedCard.collection_item_id)) ? (
                     <div>
-                      <p className="text-xs text-text-muted mb-1">{isCollection ? t('binderTypes.amountInBinder') : t('binderTypes.requiredInBinder')}</p>
+                      <p className="text-xs text-text-muted mb-1">{isCollection ? t('binderTypes.amountInBinder') : `${selectedCard.variant || t('binderTypes.anyFinish')} · ${t('binderTypes.requiredInBinder')}`}</p>
                       <div className="flex items-center gap-2">
                         <button className="btn-ghost px-2" onClick={() => changeRequiredQuantity(selectedCard, -1)} disabled={updateEntryMutation.isPending || (selectedCard.required_quantity || 1) <= 1}><Minus size={14} /></button>
                         <span className="text-lg font-bold text-text-primary min-w-8 text-center">{selectedCard.required_quantity || 1}</span>

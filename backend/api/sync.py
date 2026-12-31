@@ -7,6 +7,12 @@ from models import SyncLog, User
 from services.sync_service import perform_sync, perform_price_sync
 from scripts.backfill_tcgcsv import run as run_tcgcsv_backfill
 from scripts.backfill_chs import run as run_chs_backfill
+from services.sync_intervals import (
+    DEFAULT_FULL_SYNC_INTERVAL_DAYS,
+    parse_full_sync_interval_days,
+    parse_price_sync_interval_minutes,
+    price_sync_interval_options,
+)
 import datetime
 import logging
 
@@ -179,13 +185,18 @@ def reschedule_full_sync(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Reschedule the full sync job. Body: {"interval_days": 5}"""
+    """Reschedule the full sync job. Body: {"interval_days": <allowed days>}"""
     if current_user.role != "admin":
         raise HTTPException(status_code=403, detail="Admin access required")
     from models import Setting
     from services.scheduler import reschedule_full_sync as _reschedule_full
 
-    interval_days = int(body.get("interval_days", 5))
+    try:
+        interval_days = parse_full_sync_interval_days(
+            body.get("interval_days", DEFAULT_FULL_SYNC_INTERVAL_DAYS)
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     row = db.query(Setting).filter(Setting.key == "full_sync_interval_days").first()
     if row:
         row.value = str(interval_days)
@@ -194,7 +205,7 @@ def reschedule_full_sync(
     db.commit()
     try:
         _reschedule_full(interval_days)
-    except Exception as e:
+    except Exception:
         pass  # Scheduler may not be running in all contexts
     return {"message": f"Full sync rescheduled to every {interval_days} days"}
 
@@ -205,11 +216,26 @@ def reschedule_price_sync(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """Reschedule the price sync job. Body: {"interval_minutes": 30}"""
+    """Reschedule the price sync job. Body: {"interval_minutes": <allowed minutes>}"""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
     from models import Setting
     from services.scheduler import reschedule_price_sync as _reschedule_price
 
-    interval_minutes = int(body.get("interval_minutes", 30))
+    if "interval_minutes" not in body:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "interval_minutes is required and must be one of "
+                f"{price_sync_interval_options()} minutes"
+            ),
+        )
+    try:
+        interval_minutes = parse_price_sync_interval_minutes(
+            body["interval_minutes"]
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     # Save setting
     row = db.query(Setting).filter(Setting.key == "price_sync_interval_minutes").first()
     if row:
@@ -220,7 +246,7 @@ def reschedule_price_sync(
     # Reschedule
     try:
         _reschedule_price(interval_minutes)
-    except Exception as e:
+    except Exception:
         pass  # Scheduler may not be running in all contexts
     return {"message": f"Price sync rescheduled to every {interval_minutes} minutes"}
 
@@ -260,3 +286,54 @@ def get_sync_status(
         "last_price_sync": _sync_log_payload(last_price_sync),
         "history": history,
     }
+
+
+@router.get("/artwork-status")
+def get_artwork_status(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Artwork sweep status: artwork gaps, due sets and last run. Admin only."""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    from services.artwork_backfill import artwork_status
+
+    return artwork_status(db)
+
+
+@router.post("/artwork-recheck")
+def trigger_artwork_recheck(
+    background_tasks: BackgroundTasks,
+    body: dict | None = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """Recheck set artwork now. Body: {"setIds": [...], "limit": 40}. Admin only."""
+    if current_user.role != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    from services.artwork_backfill import reserve_artwork_sweep, run_artwork_sweep
+
+    body = body or {}
+    set_ids = body.get("setIds")
+    if set_ids is not None and (
+        not isinstance(set_ids, list) or len(set_ids) > 40
+        or any(not isinstance(sid, str) or not sid.strip() or len(sid) > 200 for sid in set_ids)
+    ):
+        raise HTTPException(status_code=422, detail="setIds must be a list of up to 40 nonempty string IDs (200 characters each)")
+    set_ids = set_ids or None
+    limit = body.get("limit")
+    if limit is not None and (type(limit) is not int or not 1 <= limit <= 40):
+        raise HTTPException(status_code=422, detail="limit must be an integer between 1 and 40")
+
+    run_id = reserve_artwork_sweep()
+    if run_id is None:
+        return {"started": False, "reason": "Artwork sweep already running"}
+
+    def run_sweep():
+        try:
+            run_artwork_sweep(limit=limit, set_ids=set_ids, force=True, _run_id=run_id)
+        except Exception:
+            logger.exception("Background artwork sweep failed")
+
+    background_tasks.add_task(run_sweep)
+    return {"started": True, "status": "queued", "runId": run_id}

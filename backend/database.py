@@ -4,6 +4,7 @@ import os
 from sqlalchemy import create_engine, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
+from services.database_password import parse_database_url
 from services.tcgdex_languages import (
     SUPPORTED_TCGDEX_LANGUAGES,
     has_lang_suffix,
@@ -16,7 +17,10 @@ DATABASE_URL = os.getenv(
     "postgresql://pokemon:changeme@localhost:5432/pokemon_tcg"
 )
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True, pool_size=10, max_overflow=20)
+engine_kwargs = {"pool_pre_ping": True}
+if not DATABASE_URL.startswith("sqlite"):
+    engine_kwargs.update({"pool_size": 10, "max_overflow": 20})
+engine = create_engine(parse_database_url(DATABASE_URL), **engine_kwargs)
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
 logger = logging.getLogger(__name__)
@@ -28,6 +32,29 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def release_idle_connection(db) -> None:
+    """Hand a read-only session's connection back to the pool before slow work.
+
+    A session keeps its connection from its first query until the transaction
+    ends, so a request that reads, then waits seconds on the network or the
+    CPU, holds a pooled connection idle the whole time; enough of those at once
+    empty the pool and every other request waits. Ends the transaction only
+    when the session has no pending object changes (``new``/``dirty``/
+    ``deleted``), so it never commits an unflushed change. Work that was
+    already flushed is not detected: ``autoflush`` is off, so this is safe for
+    its current callers, but a caller that flushes explicitly must not release
+    changes it still needs to roll back. Loaded objects stay usable, but the
+    commit expires them: the next attribute read re-queries the row, on a
+    fresh connection, so a row deleted in the meantime raises
+    ``ObjectDeletedError``.
+    """
+    in_transaction = getattr(db, "in_transaction", None)
+    if in_transaction is None or not in_transaction():
+        return
+    if not (db.new or db.dirty or db.deleted):
+        db.commit()
 
 
 DEFAULT_SETTINGS = {
@@ -75,6 +102,18 @@ def _run_migrations(conn):
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS is_custom BOOLEAN DEFAULT FALSE",
         "ALTER TABLE sets ADD COLUMN IF NOT EXISTS is_digital BOOLEAN DEFAULT FALSE",
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS is_digital BOOLEAN DEFAULT FALSE",
+        "CREATE TABLE IF NOT EXISTS currency_rates ("
+        "base_currency VARCHAR(3) NOT NULL, "
+        "quote_currency VARCHAR(3) NOT NULL, "
+        "rate DOUBLE PRECISION NOT NULL CHECK (rate > 0), "
+        "provider_date DATE NOT NULL, "
+        "synced_at TIMESTAMPTZ NOT NULL, "
+        "PRIMARY KEY (base_currency, quote_currency))",
+        "CREATE TABLE IF NOT EXISTS currency_metadata ("
+        "currency_code VARCHAR(3) PRIMARY KEY, "
+        "name VARCHAR NOT NULL, "
+        "symbol VARCHAR NOT NULL, "
+        "synced_at TIMESTAMPTZ NOT NULL)",
         # Create custom_card_matches table if it doesn't exist (handled by create_all, belt+suspenders)
         """CREATE TABLE IF NOT EXISTS custom_card_matches (
             id SERIAL PRIMARY KEY,
@@ -159,6 +198,8 @@ def _run_migrations(conn):
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS price_tcg_holo_low FLOAT",
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS price_tcg_holo_mid FLOAT",
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS price_tcg_holo_market FLOAT",
+        "ALTER TABLE cards ADD COLUMN IF NOT EXISTS price_tcg_first_edition_market FLOAT",
+        "ALTER TABLE cards ADD COLUMN IF NOT EXISTS price_tcg_usd_to_eur FLOAT",
         # v40: Add variant boolean columns
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS variants_normal BOOLEAN",
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS variants_reverse BOOLEAN",
@@ -222,6 +263,9 @@ def _run_migrations(conn):
            ON binders(user_id, auto_owned_set_id)
            WHERE auto_owned_set_id IS NOT NULL""",
         "ALTER TABLE binder_cards ADD COLUMN IF NOT EXISTS required_quantity INTEGER DEFAULT 1",
+        # Optional planned-finish tracking is additive. Existing lists keep
+        # card-only requirements; no owned copies or allocations are changed.
+        "ALTER TABLE binder_cards ADD COLUMN IF NOT EXISTS required_variant VARCHAR",
         # v47: Store gameplay data for playable-equivalent print matching.
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS stage VARCHAR",
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS evolve_from VARCHAR",
@@ -268,12 +312,11 @@ def _run_migrations(conn):
         "ALTER TABLE binder_cards DROP CONSTRAINT IF EXISTS uq_binder_card",
         """DO $$
         BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conname = 'uq_binder_collection_item'
-            ) THEN
-                ALTER TABLE binder_cards ADD CONSTRAINT uq_binder_collection_item UNIQUE (binder_id, collection_item_id);
-            END IF;
+            -- One owned row may supply both exact-finish and legacy requirements.
+            -- Build the replacement first; keep NULL requirements unique too.
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_binder_collection_item_finish
+                ON binder_cards (binder_id, collection_item_id, COALESCE(required_variant, ''));
+            ALTER TABLE binder_cards DROP CONSTRAINT IF EXISTS uq_binder_collection_item;
         END$$""",
         # v50: Product card ledger for dynamic product valuation and durable sold-card history.
         """CREATE TABLE IF NOT EXISTS product_cards (
@@ -566,6 +609,9 @@ def _run_migrations(conn):
         "CREATE INDEX IF NOT EXISTS ix_scan_queue_user_state_last_dispatched_at ON scan_queue_user_state(last_dispatched_at)",
         "CREATE INDEX IF NOT EXISTS ix_gemini_quota_state_next_request_at ON gemini_quota_state(next_request_at)",
         "CREATE INDEX IF NOT EXISTS ix_scanner_provider_limit_state_blocked_until ON scanner_provider_limit_state(blocked_until)",
+        # Optional physical card list destination for a batch scan job.
+        "ALTER TABLE scan_jobs ADD COLUMN IF NOT EXISTS binder_id INTEGER REFERENCES binders(id) ON DELETE SET NULL",
+        "CREATE INDEX IF NOT EXISTS ix_scan_jobs_binder_id ON scan_jobs(binder_id)",
         # v59: User-owned manual cards and copy-only shared templates.
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS custom_owner_id INTEGER",
         "ALTER TABLE cards ADD COLUMN IF NOT EXISTS is_shared_template BOOLEAN NOT NULL DEFAULT FALSE",
@@ -669,6 +715,55 @@ def _run_migrations(conn):
                 );
             END IF;
         END$$""",
+        # PWA P1: replayable results for Idempotency-Key requests.
+        """CREATE TABLE IF NOT EXISTS idempotency_keys (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            key VARCHAR(64) NOT NULL,
+            scope VARCHAR(64) NOT NULL,
+            request_hash VARCHAR(64) NOT NULL,
+            response_status INTEGER NOT NULL,
+            response_body JSONB NOT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            expires_at TIMESTAMP NOT NULL,
+            CONSTRAINT uq_idempotency_user_key UNIQUE (user_id, key)
+        )""",
+        "CREATE INDEX IF NOT EXISTS ix_idempotency_keys_expires_at ON idempotency_keys(expires_at)",
+        # PWA P10: Web Push subscriptions for price alerts.
+        """CREATE TABLE IF NOT EXISTS push_subscriptions (
+            id SERIAL PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            endpoint TEXT NOT NULL,
+            p256dh VARCHAR(255) NOT NULL,
+            auth VARCHAR(255) NOT NULL,
+            user_agent VARCHAR(255),
+            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            last_seen_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            last_success_at TIMESTAMP,
+            failure_count INTEGER NOT NULL DEFAULT 0,
+            CONSTRAINT uq_push_subscription_endpoint UNIQUE (endpoint)
+        )""",
+        "CREATE INDEX IF NOT EXISTS ix_push_subscriptions_user_id ON push_subscriptions(user_id)",
+        # Set-level artwork sweep bookkeeping. Card art TCGdex publishes after a
+        # card was synced is picked up by services/artwork_backfill.py, which
+        # records when each set was last checked and how many consecutive checks
+        # found nothing (backoff).
+        "ALTER TABLE sets ADD COLUMN IF NOT EXISTS artwork_checked_at TIMESTAMP",
+        "ALTER TABLE sets ADD COLUMN IF NOT EXISTS artwork_check_attempts INTEGER DEFAULT 0",
+        # Per-user manual image fallbacks for catalogue cards without official
+        # artwork. The shared cards.custom_image_url stays admin-managed, so this
+        # table is the only place a trainer's own fallback is stored.
+        """CREATE TABLE IF NOT EXISTS card_image_overrides (
+            id VARCHAR(36) PRIMARY KEY,
+            user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            card_id VARCHAR NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+            url VARCHAR NOT NULL,
+            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            CONSTRAINT uq_card_image_override_user_card UNIQUE (user_id, card_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS ix_card_image_overrides_card_id ON card_image_overrides(card_id)",
+        "CREATE INDEX IF NOT EXISTS ix_card_image_overrides_user_id ON card_image_overrides(user_id)",
     ]
     for stmt in migrations:
         try:
@@ -775,6 +870,426 @@ def harden_collection_variant_constraints(target_engine=None):
                     END IF;
                 END$$
             """))
+
+
+OIDC_IDENTITY_TABLE = "oidc_identities"
+
+
+def migrate_oidc_auth_schema(target_engine=None):
+    """Apply and verify the authentication schema required for OIDC identities.
+
+    This is a security-critical boundary, not a best-effort cleanup: OIDC-only
+    deployments must never start against a database that silently lacks the
+    identity uniqueness/FK rules or still requires a local password hash. The
+    caller invokes this outside the legacy error-swallowing migration loop so a
+    failure aborts startup rather than leaving an unconstrained schema serving
+    traffic.
+
+    The function is idempotent: it is safe on a fresh database (``create_all``
+    has already created the table) and on an upgraded database, where it drops
+    the legacy NOT NULL on ``users.hashed_password`` and creates/repairs the
+    identity table constraints.
+    """
+    target_engine = target_engine or engine
+    dialect = target_engine.dialect.name
+
+    with target_engine.begin() as conn:
+        if dialect == "postgresql":
+            conn.execute(
+                text("ALTER TABLE users ALTER COLUMN hashed_password DROP NOT NULL")
+            )
+            conn.execute(text(f"""
+                CREATE TABLE IF NOT EXISTS {OIDC_IDENTITY_TABLE} (
+                    id SERIAL PRIMARY KEY,
+                    issuer VARCHAR(1024) NOT NULL,
+                    subject VARCHAR(255) NOT NULL,
+                    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+                    CONSTRAINT uq_oidc_identity_issuer_subject
+                        UNIQUE (issuer, subject),
+                    CONSTRAINT uq_oidc_identity_issuer_user
+                        UNIQUE (issuer, user_id)
+                )
+            """))
+            # Repair a partially-created table from an interrupted earlier run.
+            for constraint_name, columns in (
+                ("uq_oidc_identity_issuer_subject", "issuer, subject"),
+                ("uq_oidc_identity_issuer_user", "issuer, user_id"),
+            ):
+                conn.execute(text(f"""
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (
+                            SELECT 1 FROM pg_constraint
+                            WHERE conname = '{constraint_name}'
+                              AND conrelid = '{OIDC_IDENTITY_TABLE}'::regclass
+                        ) THEN
+                            ALTER TABLE {OIDC_IDENTITY_TABLE}
+                                ADD CONSTRAINT {constraint_name} UNIQUE ({columns});
+                        END IF;
+                    END$$
+                """))
+            conn.execute(text(f"""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint
+                        WHERE conname = '{OIDC_IDENTITY_TABLE}_user_id_fkey'
+                          AND conrelid = '{OIDC_IDENTITY_TABLE}'::regclass
+                    ) THEN
+                        ALTER TABLE {OIDC_IDENTITY_TABLE}
+                            ADD CONSTRAINT {OIDC_IDENTITY_TABLE}_user_id_fkey
+                            FOREIGN KEY (user_id) REFERENCES users(id)
+                            ON DELETE CASCADE;
+                    END IF;
+                END$$
+            """))
+            _verify_oidc_auth_schema_postgres(conn)
+            return
+
+        if dialect == "sqlite":
+            columns = {
+                row[1]: row for row in conn.execute(text("PRAGMA table_info(users)"))
+            }
+            hashed_password = columns.get("hashed_password")
+            if hashed_password is None or hashed_password[3]:
+                raise RuntimeError(
+                    "Existing SQLite users.hashed_password is NOT NULL; this build "
+                    "requires nullable password hashes for SSO accounts. Upgrade "
+                    "with a PostgreSQL database or recreate the SQLite database."
+                )
+            exists = conn.execute(text(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = :name"
+            ), {"name": OIDC_IDENTITY_TABLE}).scalar()
+            if not exists:
+                raise RuntimeError(
+                    f"SQLite schema is missing the {OIDC_IDENTITY_TABLE} table"
+                )
+            return
+
+        raise RuntimeError(
+            f"OIDC auth schema migration is not implemented for {dialect}"
+        )
+
+
+def _verify_oidc_auth_schema_postgres(conn):
+    """Fail fast unless the PostgreSQL auth schema has the required shape."""
+    nullable = conn.execute(text("""
+        SELECT is_nullable
+        FROM information_schema.columns
+        WHERE table_schema = current_schema()
+          AND table_name = 'users'
+          AND column_name = 'hashed_password'
+    """)).scalar()
+    if nullable != "YES":
+        raise RuntimeError(
+            "users.hashed_password must be nullable for SSO-only accounts"
+        )
+
+    table_exists = conn.execute(text(
+        "SELECT to_regclass(:name)"
+    ), {"name": OIDC_IDENTITY_TABLE}).scalar()
+    if not table_exists:
+        raise RuntimeError(f"Missing required table {OIDC_IDENTITY_TABLE}")
+
+    constraints = {
+        row[0]
+        for row in conn.execute(text(f"""
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = '{OIDC_IDENTITY_TABLE}'::regclass
+              AND contype = 'u'
+        """))
+    }
+    missing = {
+        "uq_oidc_identity_issuer_subject",
+        "uq_oidc_identity_issuer_user",
+    } - constraints
+    if missing:
+        raise RuntimeError(
+            "OIDC identity uniqueness constraints are missing: " + ", ".join(sorted(missing))
+        )
+
+    cascade = conn.execute(text(f"""
+        SELECT confdeltype FROM pg_constraint
+        WHERE conrelid = '{OIDC_IDENTITY_TABLE}'::regclass
+          AND contype = 'f'
+          AND confrelid = 'users'::regclass
+    """)).scalar()
+    if cascade != "c":
+        raise RuntimeError(
+            "OIDC identity user foreign key must use ON DELETE CASCADE"
+        )
+
+
+OIDC_TRANSACTION_TABLE = "oidc_auth_transactions"
+
+_OIDC_TRANSACTION_COLUMNS = {
+    "id",
+    "operation",
+    "phase",
+    "issuer",
+    "state_digest",
+    "browser_digest",
+    "nonce_ciphertext",
+    "verifier_ciphertext",
+    "subject",
+    "auth_time",
+    "username_hint",
+    "user_id",
+    "bearer_fingerprint",
+    "handoff_digest",
+    "expires_at",
+    "created_at",
+    "consumed_at",
+}
+
+_OIDC_TRANSACTION_CHECKS = {
+    "ck_oidc_transaction_operation": "operation IN ('login', 'link')",
+    "ck_oidc_transaction_phase": "phase IN ('authorization', 'handoff')",
+}
+
+
+def migrate_oidc_transaction_schema(target_engine=None):
+    """Apply and verify the DB-backed OIDC transaction schema.
+
+    Like the identity migration this is a fail-fast security boundary: without
+    the transaction table, unique one-use digests and the user cascade, OIDC
+    endpoints must not serve traffic. It runs outside the legacy
+    error-swallowing migration loop and is idempotent on fresh and upgraded
+    databases.
+
+    PostgreSQL also drops the ``created_at`` default: every insert supplies the
+    value, so a default would only mask a caller that forgot. SQLite keeps its
+    default because dropping it needs a full table rebuild; inserts still pass
+    the value explicitly there.
+    """
+    target_engine = target_engine or engine
+    dialect = target_engine.dialect.name
+
+    with target_engine.begin() as conn:
+        if dialect == "postgresql":
+            conn.execute(text(f"""
+                CREATE TABLE IF NOT EXISTS {OIDC_TRANSACTION_TABLE} (
+                    id SERIAL PRIMARY KEY,
+                    operation VARCHAR(16) NOT NULL,
+                    phase VARCHAR(16) NOT NULL,
+                    issuer VARCHAR(1024) NOT NULL,
+                    state_digest VARCHAR(64),
+                    browser_digest VARCHAR(64) NOT NULL,
+                    nonce_ciphertext BYTEA,
+                    verifier_ciphertext BYTEA,
+                    subject VARCHAR(255),
+                    auth_time INTEGER,
+                    username_hint VARCHAR(64),
+                    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+                    bearer_fingerprint VARCHAR(64),
+                    handoff_digest VARCHAR(64),
+                    expires_at TIMESTAMP NOT NULL,
+                    created_at TIMESTAMP NOT NULL,
+                    consumed_at TIMESTAMP,
+                    CONSTRAINT uq_oidc_transaction_state_digest
+                        UNIQUE (state_digest),
+                    CONSTRAINT uq_oidc_transaction_handoff_digest
+                        UNIQUE (handoff_digest),
+                    CONSTRAINT ck_oidc_transaction_operation
+                        CHECK (operation IN ('login', 'link')),
+                    CONSTRAINT ck_oidc_transaction_phase
+                        CHECK (phase IN ('authorization', 'handoff'))
+                )
+            """))
+            # Upgrade an existing transaction table from before the bounded
+            # username-hint column. Fail-fast verification below still runs.
+            conn.execute(text(
+                f"ALTER TABLE {OIDC_TRANSACTION_TABLE} "
+                "ADD COLUMN IF NOT EXISTS username_hint VARCHAR(64)"
+            ))
+            # Every insert supplies created_at; a database default would only
+            # hide a caller that forgot. Metadata-only and idempotent on an
+            # upgraded table. SQLite keeps its default: dropping it there needs a
+            # full table rebuild, and inserts always pass the value anyway.
+            conn.execute(text(
+                f"ALTER TABLE {OIDC_TRANSACTION_TABLE} "
+                "ALTER COLUMN created_at DROP DEFAULT"
+            ))
+            # Repair constraints from an interrupted earlier run.
+            for constraint_name, columns in (
+                ("uq_oidc_transaction_state_digest", "state_digest"),
+                ("uq_oidc_transaction_handoff_digest", "handoff_digest"),
+            ):
+                conn.execute(text(f"""
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (
+                            SELECT 1 FROM pg_constraint
+                            WHERE conname = '{constraint_name}'
+                              AND conrelid = '{OIDC_TRANSACTION_TABLE}'::regclass
+                        ) THEN
+                            ALTER TABLE {OIDC_TRANSACTION_TABLE}
+                                ADD CONSTRAINT {constraint_name} UNIQUE ({columns});
+                        END IF;
+                    END$$
+                """))
+            for constraint_name, expression in _OIDC_TRANSACTION_CHECKS.items():
+                conn.execute(text(f"""
+                    DO $$
+                    BEGIN
+                        IF NOT EXISTS (
+                            SELECT 1 FROM pg_constraint
+                            WHERE conname = '{constraint_name}'
+                              AND conrelid = '{OIDC_TRANSACTION_TABLE}'::regclass
+                        ) THEN
+                            ALTER TABLE {OIDC_TRANSACTION_TABLE}
+                                ADD CONSTRAINT {constraint_name} CHECK ({expression});
+                        END IF;
+                    END$$
+                """))
+            conn.execute(text(f"""
+                DO $$
+                BEGIN
+                    IF NOT EXISTS (
+                        SELECT 1 FROM pg_constraint
+                        WHERE conrelid = '{OIDC_TRANSACTION_TABLE}'::regclass
+                          AND contype = 'f'
+                          AND confrelid = 'users'::regclass
+                          AND confdeltype = 'c'
+                    ) THEN
+                        ALTER TABLE {OIDC_TRANSACTION_TABLE}
+                            ADD CONSTRAINT {OIDC_TRANSACTION_TABLE}_user_id_fkey
+                            FOREIGN KEY (user_id) REFERENCES users(id)
+                            ON DELETE CASCADE;
+                    END IF;
+                END$$
+            """))
+            conn.execute(text(
+                f"CREATE INDEX IF NOT EXISTS ix_oidc_transaction_browser_digest "
+                f"ON {OIDC_TRANSACTION_TABLE} (browser_digest)"
+            ))
+            conn.execute(text(
+                f"CREATE INDEX IF NOT EXISTS ix_oidc_transaction_expires_at "
+                f"ON {OIDC_TRANSACTION_TABLE} (expires_at)"
+            ))
+            conn.execute(text(
+                f"CREATE INDEX IF NOT EXISTS ix_oidc_transaction_user_id "
+                f"ON {OIDC_TRANSACTION_TABLE} (user_id)"
+            ))
+            _verify_oidc_transaction_schema_postgres(conn)
+            return
+
+        if dialect == "sqlite":
+            exists = conn.execute(text(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = :name"
+            ), {"name": OIDC_TRANSACTION_TABLE}).scalar()
+            if not exists:
+                raise RuntimeError(
+                    f"SQLite schema is missing the {OIDC_TRANSACTION_TABLE} table"
+                )
+            columns = {
+                row[1]
+                for row in conn.execute(
+                    text(f"PRAGMA table_info({OIDC_TRANSACTION_TABLE})")
+                )
+            }
+            if "username_hint" not in columns:
+                conn.execute(text(
+                    f"ALTER TABLE {OIDC_TRANSACTION_TABLE} "
+                    "ADD COLUMN username_hint VARCHAR(64)"
+                ))
+                columns.add("username_hint")
+            missing = _OIDC_TRANSACTION_COLUMNS - columns
+            if missing:
+                raise RuntimeError(
+                    "OIDC transaction schema is missing columns: "
+                    + ", ".join(sorted(missing))
+                )
+            unique_columns = set()
+            for index_row in conn.execute(
+                text(f"PRAGMA index_list({OIDC_TRANSACTION_TABLE})")
+            ):
+                if not index_row[2]:
+                    continue
+                index_name = index_row[1]
+                unique_columns.add(frozenset(
+                    row[2]
+                    for row in conn.execute(
+                        text(f"PRAGMA index_info('{index_name}')")
+                    )
+                    if row[2] is not None
+                ))
+            for required in ("state_digest", "handoff_digest"):
+                if frozenset({required}) not in unique_columns:
+                    raise RuntimeError(
+                        f"OIDC transaction schema is missing UNIQUE({required})"
+                    )
+            table_sql = conn.execute(text(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = :name"
+            ), {"name": OIDC_TRANSACTION_TABLE}).scalar() or ""
+            for constraint_name in _OIDC_TRANSACTION_CHECKS:
+                if constraint_name not in table_sql:
+                    raise RuntimeError(
+                        "OIDC transaction schema is missing CHECK constraint "
+                        f"{constraint_name}"
+                    )
+            return
+
+        raise RuntimeError(
+            f"OIDC transaction schema migration is not implemented for {dialect}"
+        )
+
+
+def _verify_oidc_transaction_schema_postgres(conn):
+    """Fail fast unless the PostgreSQL OIDC transaction schema is complete."""
+    table_exists = conn.execute(text(
+        "SELECT to_regclass(:name)"
+    ), {"name": OIDC_TRANSACTION_TABLE}).scalar()
+    if not table_exists:
+        raise RuntimeError(f"Missing required table {OIDC_TRANSACTION_TABLE}")
+
+    columns = {
+        row[0]
+        for row in conn.execute(text("""
+            SELECT column_name
+            FROM information_schema.columns
+            WHERE table_schema = current_schema()
+              AND table_name = :name
+        """), {"name": OIDC_TRANSACTION_TABLE})
+    }
+    missing = _OIDC_TRANSACTION_COLUMNS - columns
+    if missing:
+        raise RuntimeError(
+            "OIDC transaction schema is missing columns: "
+            + ", ".join(sorted(missing))
+        )
+
+    constraints = {
+        row[0]
+        for row in conn.execute(text(f"""
+            SELECT conname FROM pg_constraint
+            WHERE conrelid = '{OIDC_TRANSACTION_TABLE}'::regclass
+              AND contype IN ('u', 'c')
+        """))
+    }
+    required_constraints = {
+        "uq_oidc_transaction_state_digest",
+        "uq_oidc_transaction_handoff_digest",
+        *_OIDC_TRANSACTION_CHECKS,
+    }
+    missing_constraints = required_constraints - constraints
+    if missing_constraints:
+        raise RuntimeError(
+            "OIDC transaction schema is missing constraints: "
+            + ", ".join(sorted(missing_constraints))
+        )
+
+    cascade = conn.execute(text(f"""
+        SELECT confdeltype FROM pg_constraint
+        WHERE conrelid = '{OIDC_TRANSACTION_TABLE}'::regclass
+          AND contype = 'f'
+          AND confrelid = 'users'::regclass
+    """)).scalar()
+    if cascade != "c":
+        raise RuntimeError(
+            "OIDC transaction user foreign key must use ON DELETE CASCADE"
+        )
 
 
 def migrate_legacy_collection_binder_entries():
@@ -1077,8 +1592,61 @@ def migrate_card_ids():
         db.close()
 
 
-def init_db():
-    """Initialize the database: create tables, run migrations, seed settings."""
+def migrate_admin_user_settings(db) -> bool:
+    """Move legacy global per-user settings to the first administrator.
+
+    Environment credentials are deliberately not copied. Telegram values are
+    resolved from the environment at read time, so a copy would leave a stale
+    row behind when the environment is rotated. The Gemini key keeps its
+    environment seed because the scanner reads it only from the user row.
+    """
+    from models import Setting, User, UserSetting
+
+    admin = db.query(User).filter(User.role == "admin").first()
+    if not admin:
+        return False
+
+    per_user_keys = {
+        "language", "currency", "price_primary", "price_display",
+        "telegram_bot_token", "telegram_chat_id", "telegram_enabled",
+        "price_alerts_enabled", "price_alert_threshold",
+        "gemini_api_key", "trainer_name", "portfolio_display_mode",
+    }
+    for key in per_user_keys:
+        existing_user_setting = db.query(UserSetting).filter(
+            UserSetting.user_id == admin.id, UserSetting.key == key
+        ).first()
+        if existing_user_setting:
+            continue
+        global_row = db.query(Setting).filter(Setting.key == key).first()
+        if global_row:
+            db.add(UserSetting(user_id=admin.id, key=key, value=global_row.value))
+        elif key == "gemini_api_key":
+            value = os.environ.get("GEMINI_API_KEY", "")
+            if value:
+                db.add(UserSetting(user_id=admin.id, key=key, value=value))
+    db.commit()
+    return True
+
+
+def init_db(*, enable_oidc_schema: bool | None = None):
+    """Initialize the database: create tables, run migrations, seed settings.
+
+    ``enable_oidc_schema`` gates the two OIDC schema boundaries. A fresh database
+    already has the correct shape from ``create_all``; the extra migrations only
+    matter for databases created by an earlier release, and running them in local
+    mode would abort startup on an existing SQLite database whose
+    ``users.hashed_password`` is still NOT NULL.
+
+    ``None`` (the default) resolves the configured policy here, so a caller that
+    omits the keyword cannot under-migrate a database that this process will then
+    serve with OIDC enabled.
+    """
+    if enable_oidc_schema is None:
+        from services.auth_policy import load_auth_policy
+
+        enable_oidc_schema = load_auth_policy().oidc is not None
+
     from models import Base as ModelBase, Setting, User
     ModelBase.metadata.create_all(bind=engine)
 
@@ -1088,6 +1656,19 @@ def init_db():
             _run_migrations(conn)
     except Exception:
         pass  # Non-blocking — may not be needed on fresh installs
+
+    if enable_oidc_schema:
+        # Authentication schema is a security boundary: OIDC identity uniqueness
+        # and nullable password hashes must be present before any traffic is
+        # served. It is deliberately outside the legacy error-swallowing loop
+        # above so a failure aborts startup instead of serving an unconstrained
+        # authentication schema.
+        migrate_oidc_auth_schema()
+        # Transaction persistence is the second half of the same fail-fast
+        # boundary: OIDC login/link callbacks must never run without a shared,
+        # one-use, browser-bound transaction store. Identity schema first, then
+        # transactions.
+        migrate_oidc_transaction_schema()
 
     # Migrate card IDs to composite format (idempotent)
     try:
@@ -1142,39 +1723,10 @@ def init_db():
         db.rollback()
         logger.warning("Digital catalogue flag refresh: %s", e)
 
-    # v42: Migrate per-user settings from global to admin user
+    # v42: Move legacy global per-user settings to the first admin. Environment
+    # credentials are resolved at read time instead of being copied into rows.
     try:
-        from models import UserSetting
-        admin = db.query(User).filter(User.role == "admin").first()
-        if admin:
-            per_user_keys = {
-                "language", "currency", "price_primary", "price_display",
-                "telegram_bot_token", "telegram_chat_id", "telegram_enabled",
-                "price_alerts_enabled", "price_alert_threshold",
-                "gemini_api_key", "trainer_name", "portfolio_display_mode",
-            }
-            for key in per_user_keys:
-                existing_user_setting = db.query(UserSetting).filter(
-                    UserSetting.user_id == admin.id, UserSetting.key == key
-                ).first()
-                if existing_user_setting:
-                    continue
-                global_row = db.query(Setting).filter(Setting.key == key).first()
-                if global_row:
-                    db.add(UserSetting(user_id=admin.id, key=key, value=global_row.value))
-                elif key == "telegram_bot_token":
-                    val = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-                    if val:
-                        db.add(UserSetting(user_id=admin.id, key=key, value=val))
-                elif key == "telegram_chat_id":
-                    val = os.environ.get("TELEGRAM_CHAT_ID", "")
-                    if val:
-                        db.add(UserSetting(user_id=admin.id, key=key, value=val))
-                elif key == "gemini_api_key":
-                    val = os.environ.get("GEMINI_API_KEY", "")
-                    if val:
-                        db.add(UserSetting(user_id=admin.id, key=key, value=val))
-            db.commit()
+        migrate_admin_user_settings(db)
     except Exception as e:
         db.rollback()
         logger.warning("User settings migration: %s", e)

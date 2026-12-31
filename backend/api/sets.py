@@ -1,6 +1,6 @@
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from sqlalchemy import text, func
@@ -8,6 +8,7 @@ from api.auth import get_current_user
 from database import get_db
 from models import Set, Card, CollectionItem, User
 from services.card_state import card_state_summaries
+from services.card_image_overrides import decorate_cards_with_overrides
 from schemas import SetBase
 from services import pokemon_api
 from services.card_fallbacks import (
@@ -19,10 +20,25 @@ from services.card_numbers import natural_card_number_key
 from services.card_upsert import upsert_card
 from services.card_visibility import get_configured_sync_languages, visible_set_filter
 from services.digital_sets import digital_sets_enabled
-from services.display_language import get_tcgdex_display_language
+from services.display_language import get_display_language, get_tcgdex_display_language
 from services.tcgdex_languages import DEFAULT_TCGDEX_SYNC_LANGUAGES, has_lang_suffix, is_supported_tcgdex_language, normalize_tcgdex_language
 
 router = APIRouter()
+
+
+from services.set_selection import SetSelectionRequest, add_set_selection
+
+
+@router.post('/{set_id}/selection')
+def add_selection_to_list(
+    set_id: str,
+    selection: SetSelectionRequest,
+    request: Request,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Atomically add selected set cards to a wishlist or existing/new binder."""
+    return add_set_selection(db, current_user, set_id, selection, headers=request.headers)
 
 
 class MarkSetsSeenRequest(BaseModel):
@@ -60,6 +76,7 @@ def get_sets(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
     refresh: bool = False,
+    name_lang: Optional[str] = None,
     lang: Optional[str] = Query(None, description="Language filter: supported TCGdex language code or 'all'"),
 ):
     """Get all sets, optionally refresh from TCGdex API.
@@ -118,7 +135,25 @@ def get_sets(
         set_lang = set_obj.lang or 'en'
         set_obj.owned_count = owned_map.get((tcg_id, set_lang), 0)
 
-    return sets
+    # Only a matching catalogue identity is a translation. Regional expansions
+    # with different IDs must not be guessed from names, dates or abbreviations.
+    name_language = normalize_tcgdex_language(
+        name_lang if name_lang is not None else get_display_language(db, current_user.id)
+    )
+    identities = {item.tcg_set_id for item in sets if item.tcg_set_id}
+    translations = {}
+    if identities and is_supported_tcgdex_language(name_language):
+        for item in db.query(Set).filter(Set.lang == name_language, Set.tcg_set_id.in_(identities)).all():
+            translations.setdefault(item.tcg_set_id, []).append(item)
+    result = []
+    for item in sets:
+        matches = translations.get(item.tcg_set_id, [])
+        translated = matches[0] if len(matches) == 1 and matches[0].name.strip() else None
+        result.append(SetBase.model_validate(item).model_copy(update={
+            "translated_name": translated.name if translated else None,
+            "translated_name_lang": name_language if translated else None,
+        }))
+    return result
 
 
 @router.get("/new")
@@ -218,7 +253,7 @@ def get_set_checklist(
             for card_data in set_data.get("cards", []):
                 parsed = pokemon_api.parse_card_for_db(card_data, default_set_id=tcg_id, lang=set_lang)
                 parsed = apply_cross_language_fallbacks(db, parsed)
-                upsert_card(db, parsed)
+                upsert_card(db, parsed, partial=True)
             db.commit()
             cards = query_set_cards()
         except Exception:
@@ -233,7 +268,7 @@ def get_set_checklist(
     if fallback_enabled and (not cards or (set_total and len(cards) < set_total)):
         try:
             for parsed in build_missing_language_cards_for_set(db, tcg_id, set_lang, expected_total=set_total):
-                upsert_card(db, parsed)
+                upsert_card(db, parsed, partial=True)
             db.commit()
         except Exception:
             db.rollback()
@@ -258,6 +293,7 @@ def get_set_checklist(
     )
     owned_count = sum(1 for summary in summaries.values() if summary["owned"])
     total_count = len(cards)
+    decorate_cards_with_overrides(db, current_user.id, cards)
 
     checklist = []
     for card in cards:
@@ -281,6 +317,9 @@ def get_set_checklist(
             "rarity": card.rarity,
             "images_small": card.images_small,
             "images_large": card.images_large,
+            "custom_image_url": getattr(card, "custom_image_url", None),
+            "custom_image_url_override": getattr(card, "custom_image_url_override", None),
+            "custom_image_proxy_url": getattr(card, "custom_image_proxy_url", None),
             "image_source_lang": getattr(card, "image_source_lang", None),
             "data_source_lang": getattr(card, "data_source_lang", None),
             "data_source_provider": getattr(card, "data_source_provider", None),
@@ -296,7 +335,8 @@ def get_set_checklist(
                     "quantity": item.quantity,
                     "condition": item.condition,
                     "variant": item.variant,
-                    "printing_details": [tag.name for tag in item.printing_detail_tags],
+                    "printing_details": [tag.value for tag in item.printing_detail_tags],
+                    "printing_effect": item.printing_effect,
                     "lang": item.lang,
                     "purchase_price": item.purchase_price,
                 }
@@ -314,6 +354,12 @@ def get_set_checklist(
             "price_avg1_holo": card.price_avg1_holo,
             "price_avg7_holo": card.price_avg7_holo,
             "price_avg30_holo": card.price_avg30_holo,
+            "price_tcg_normal_market": card.price_tcg_normal_market,
+            "price_tcg_holo_market": card.price_tcg_holo_market,
+            "price_tcg_reverse_market": card.price_tcg_reverse_market,
+            "price_tcg_first_edition_market": card.price_tcg_first_edition_market,
+            "price_tcg_usd_to_eur": card.price_tcg_usd_to_eur,
+            "tcgplayer_fallback_allowed": card.tcgplayer_fallback_allowed,
             "dex_ids": getattr(card, "dex_ids", None),
             "pokedex_entry_ids": getattr(card, "pokedex_entry_ids", None),
             "cardmarket_products": getattr(card, "cardmarket_products", None),
